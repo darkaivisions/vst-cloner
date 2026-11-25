@@ -21,7 +21,7 @@ export function isNeuralProfile(profile: Profile): boolean {
   return profile.manifest.capture.plan?.planner === "neural" || profile.files.has(NEURAL_MODEL_FILE);
 }
 
-export function storedNeuralModel(profile: Profile): (NeuralModel & { trainEsr?: number; validateEsr?: number }) | undefined {
+export function storedNeuralModel(profile: Profile): (NeuralModel & { trainEsr?: number; validateEsr?: number; trainSpectralDb?: number; validateSpectralDb?: number }) | undefined {
   const data = profile.files.get(NEURAL_MODEL_FILE);
   if (!data) return undefined;
   const model = JSON.parse(strFromU8(data)) as NeuralModel & { revision?: number };
@@ -42,24 +42,50 @@ export function neuralVerdict(esr: number): string {
 
 const percent = (esr: number) => `${(esr * 100).toFixed(esr < 0.1 ? 2 : 1)} % (${esrToDb(esr).toFixed(1)} dB)`;
 
-export function formatNeuralModel(model: NeuralModel & { trainEsr?: number; validateEsr?: number }): string[] {
+export function formatNeuralModel(model: NeuralModel & { trainEsr?: number; validateEsr?: number; trainSpectralDb?: number; validateSpectralDb?: number }): string[] {
   const lines = [
     `Universal clone: recurrent network (LSTM, ${model.hidden} units) conditioned on ${model.parameters.length} control${model.parameters.length === 1 ? "" : "s"}` +
       (model.names.length ? ` (${model.names.join(", ")})` : ""),
   ];
+  if (model.tail) lines.push(`Reverb tail: decaying noise per octave band, its level, decay and predelay set by the controls`);
+  if (model.echo) lines.push(`Echo: a feedback delay whose time follows the controls (up to ${(model.echo.maxLag / model.sampleRate).toFixed(1)} s)`);
+  if (model.tail && model.trainSpectralDb !== undefined) {
+    // a tail of noise never matches sample by sample: the sound decides
+    lines.push(`Model vs. original (training settings): sound off by ${model.trainSpectralDb.toFixed(2)} dB – ${spectralVerdict(model.trainSpectralDb)}`);
+    if (model.validateSpectralDb !== undefined) lines.push(`Prediction of unseen combinations: sound off by ${model.validateSpectralDb.toFixed(2)} dB – ${spectralVerdict(model.validateSpectralDb)}`);
+    return lines;
+  }
   if (model.trainEsr !== undefined) lines.push(`Model vs. original (training settings): error ${percent(model.trainEsr)} – ${neuralVerdict(model.trainEsr)}`);
   if (model.validateEsr !== undefined) lines.push(`Prediction of unseen combinations: error ${percent(model.validateEsr)} – ${neuralVerdict(model.validateEsr)}`);
   return lines;
 }
 
 /**
- * Verdict on a verified clone: by the typical setting (median), so that one setting with the resonance at
- * self-oscillation does not decide it; the mean and the outliers are reported next to it.
+ * Verdict by the phase-blind spectral deviation (spectralDeviationDb), for clones with a reverb tail: a tail of noise
+ * never matches sample by sample, however right it sounds. gxts9 at 0.65 % error shows 0.9 dB, the reverb engine on
+ * MVerb about 3 dB.
  */
-export const neuralReportVerdict = (report: { esr: number; median?: number }): string => neuralVerdict(report.median ?? report.esr);
+export function spectralVerdict(db: number): string {
+  if (db < 1) return "excellent";
+  if (db < 2) return "very good";
+  if (db < 3) return "good";
+  if (db < 5) return "usable";
+  return "inaccurate";
+}
+
+/**
+ * Verdict on a verified clone: by the typical setting (median), so that one setting with the resonance at
+ * self-oscillation does not decide it; the mean and the outliers are reported next to it. A clone with a tail path
+ * is judged by how it sounds (spectralVerdict).
+ */
+export const neuralReportVerdict = (report: { esr: number; median?: number; phaseBlind?: boolean; spectralDb?: { median: number } }): string =>
+  report.phaseBlind && report.spectralDb ? spectralVerdict(report.spectralDb.median) : neuralVerdict(report.median ?? report.esr);
 
 export function formatNeuralVerify(report: NeuralVerifyReport): string[] {
-  const lines = [`Clone vs. original (${report.renders} settings): typical setting ${percent(report.median)} – ${neuralReportVerdict(report)}`];
+  const lines = report.phaseBlind && report.spectralDb
+    ? [`Clone vs. original (${report.renders} settings): sound off by ${report.spectralDb.median.toFixed(2)} dB in the typical setting – ${neuralReportVerdict(report)}`,
+      `  error sample by sample (a reverb tail never matches so): typical setting ${percent(report.median)}`]
+    : [`Clone vs. original (${report.renders} settings): typical setting ${percent(report.median)} – ${neuralReportVerdict(report)}`];
   lines.push(`  mean ${percent(report.esr)}` + (report.outliers ? `; ${report.outliers} setting${report.outliers === 1 ? "" : "s"} off by half the signal or more` : ""));
   if (report.spectralDb) lines.push(`  sound (spectrum over time, phase-blind): typical setting ${report.spectralDb.median.toFixed(2)} dB, mean ${report.spectralDb.mean.toFixed(2)} dB`);
   if (report.validate !== undefined) lines.push(`  of which unseen combinations: error ${percent(report.validate)}`);
@@ -86,7 +112,7 @@ export interface NeuralCloneOptions {
 }
 
 export interface NeuralCloneResult {
-  model: NeuralModel & { trainEsr?: number; validateEsr?: number };
+  model: NeuralModel & { trainEsr?: number; validateEsr?: number; trainSpectralDb?: number; validateSpectralDb?: number };
   build: BuildResult;
   verify?: NeuralVerifyReport;
   gui?: { controls: number; comparison?: GuiComparison };
@@ -113,7 +139,13 @@ export async function cloneNeuralProfile(options: NeuralCloneOptions): Promise<N
       ...(options.onProgress ? { onProgress: options.onProgress } : {}),
       ...(options.minutes ? { minutes: options.minutes } : {}),
     });
-    model = { ...trained.model, trainEsr: trained.trainEsr, ...(trained.validateEsr !== undefined ? { validateEsr: trained.validateEsr } : {}) };
+    model = {
+      ...trained.model,
+      trainEsr: trained.trainEsr,
+      ...(trained.validateEsr !== undefined ? { validateEsr: trained.validateEsr } : {}),
+      ...(trained.trainSpectralDb !== undefined ? { trainSpectralDb: trained.trainSpectralDb } : {}),
+      ...(trained.validateSpectralDb !== undefined ? { validateSpectralDb: trained.validateSpectralDb } : {}),
+    };
   }
   for (const line of formatNeuralModel(model)) log("info", line);
 

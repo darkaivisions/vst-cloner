@@ -5,6 +5,7 @@
 #include "CloneModel.h"
 #include "NeuralEngine.h"
 #include "RateAdapter.h"
+#include "TailEngine.h"
 
 #include <array>
 #include <vector>
@@ -14,11 +15,12 @@ class CloneProcessor final : public juce::AudioProcessor
 {
 public:
     CloneProcessor();
+    ~CloneProcessor() override;
 
     const juce::String getName() const override { return clonemodel::pluginName; }
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return clonemodel::tailPath ? clonemodel::tailSeconds : 0.0; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -30,7 +32,7 @@ public:
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     /** Clears the filters; the next block jumps to the parameter values without smoothing. */
     void reset() override;
-    void releaseResources() override {}
+    void releaseResources() override;
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
 
@@ -67,6 +69,55 @@ private:
     /** the host runs at another rate than the network was trained at: the network computes at its own rate */
     bool resample = false;
     std::array<vch::RateAdapter, 2> adapters;
+
+    /** tail path: a convolution per channel (noise of its own), its impulse rebuilt on a thread when the knobs move */
+    std::array<vch::TailConvolver, 2> tails;
+    /** with the network resampled, the tail's input waits as long as the network's way takes */
+    std::array<std::vector<float>, 2> tailDelay;
+    int tailDelayPosition = 0;
+    /** counts resets: impulses ordered before one are refused */
+    unsigned tailGeneration = 0;
+
+    class TailBuilder final : public juce::Thread
+    {
+    public:
+        explicit TailBuilder (CloneProcessor& p) : juce::Thread ("vst-cloner tail"), owner (p) {}
+        /** orders an impulse for these conditions; generation: the processor's resets so far */
+        void post (const vch::TailConditions& k, unsigned generation)
+        {
+            {
+                const std::lock_guard<std::mutex> lock (latestLock);
+                latest = k;
+                latestGeneration = generation;
+            }
+            wake.signal();
+        }
+        void run() override
+        {
+            while (! threadShouldExit())
+            {
+                if (! wake.wait (100))
+                    continue;
+                vch::TailConditions k;
+                unsigned generation = 0;
+                {
+                    const std::lock_guard<std::mutex> lock (latestLock);
+                    k = latest;
+                    generation = latestGeneration;
+                }
+                for (auto& tail : owner.tails)
+                    tail.offer (tail.build (k), generation);
+            }
+        }
+
+    private:
+        CloneProcessor& owner;
+        std::mutex latestLock;
+        vch::TailConditions latest;
+        unsigned latestGeneration = 0;
+        juce::WaitableEvent wake;
+    };
+    TailBuilder tailBuilder { *this };
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (CloneProcessor)
 };

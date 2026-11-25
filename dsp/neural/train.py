@@ -27,6 +27,7 @@ import numpy as np
 import torch
 
 import echo as echopath
+import reverb as tailpath
 
 
 def emit(kind, **fields):
@@ -126,15 +127,18 @@ class Model(torch.nn.Module):
     The knobs only change when a control moves, so the plugin computes film() per block, not per sample.
     """
 
-    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False):
+    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False):
         super().__init__()
         self.use_film = use_film
         # with an echo path (echo.py) the LSTM also hears the echo w(t), and film() sets its wet level, feedback and
         # two filters: ECHO_ROWS more rows after the level
         self.echo = echo
+        # with a tail path (reverb.py) film() also sets the tail's level and decay per band and its predelay: rows after
+        # those of the echo path
+        self.tail = tail
         self.lstm = torch.nn.LSTM(1 + int(echo) + conditions, hidden, batch_first=True)
         self.film1 = torch.nn.Linear(max(1, conditions), film_hidden)
-        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0))
+        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0) + (tailpath.ROWS if tail else 0))
         self.dense = torch.nn.Linear(hidden, outputs)
         self.hidden = hidden
         self.outputs = outputs
@@ -150,6 +154,22 @@ class Model(torch.nn.Module):
                 e = 2 * hidden + outputs + 1
                 self.film2.bias[e + 2] = 1.0
                 self.film2.bias[e + 2 + echopath.BIQUAD_ROWS] = 1.0
+            if tail:
+                # the tail starts quiet (−70 dB per band) and close to the direct sound (predelay ≈ 9 ms)
+                t = self.tail_row()
+                self.film2.bias[t: t + tailpath.BANDS] = -8.0
+                self.film2.bias[t + 2 * tailpath.BANDS] = -4.0
+
+    def tail_row(self):
+        return 2 * self.hidden + self.outputs + 1 + (ECHO_ROWS if self.echo else 0)
+
+    def tail_rows(self, cond):
+        """film() rows of the tail path (reverb.controls reads them), per example"""
+        if cond.shape[1] == 0:
+            cond = torch.zeros(cond.shape[0], 1, device=cond.device)
+        f = self.film2(torch.tanh(self.film1(cond)))
+        t = self.tail_row()
+        return f[:, t: t + tailpath.ROWS]
 
     def film(self, cond):
         if cond.shape[1] == 0:
@@ -229,14 +249,15 @@ def batches(renders, channels, window, warmup, batch, rng, per=1):
     for i in range(batch):
         if i % per == 0:
             r = renders[rng.randrange(len(renders))]
+            # the windows of one render share its channel (the tail path's noise differs per channel)
+            ch = rng.randrange(channels)
         n = r["x"].shape[0]
         start = rng.randrange(0, max(1, n - length))
-        ch = rng.randrange(channels)
         xs.append(r["x"][start:start + length])
         ys.append(r["y"][start:start + length, ch])
         cs.append(r["cond"])
         ps.append(r["power"])
-        chosen.append(r)
+        chosen.append((r, ch))
         starts.append(start)
     return np.stack(xs)[:, :, None], np.stack(ys)[:, :, None], np.stack(cs), np.array(ps, dtype=np.float32), chosen, starts
 
@@ -244,11 +265,20 @@ def batches(renders, channels, window, warmup, batch, rng, per=1):
 def echo_windows(model, chosen, starts, length, per, device):
     """the echo path's signal for the windows of a batch: computed over each render once, then cut"""
     first = list(range(0, len(chosen), per))
-    Xf = torch.stack([chosen[i]["Xf"] for i in first])
-    lag = torch.tensor([chosen[i]["lag"] for i in first], device=device, dtype=torch.float32)
-    cond = torch.from_numpy(np.stack([chosen[i]["cond"] for i in first])).to(device)
+    Xf = torch.stack([chosen[i][0]["Xf"] for i in first])
+    lag = torch.tensor([chosen[i][0]["lag"] for i in first], device=device, dtype=torch.float32)
+    cond = torch.from_numpy(np.stack([chosen[i][0]["cond"] for i in first])).to(device)
     w = model.echo_signal(Xf, lag, cond)
     return torch.stack([w[i // per, s:s + length] for i, s in enumerate(starts)])[:, :, None]
+
+
+def tail_windows(model, chosen, starts, length, per, noise, rate, device):
+    """the tail path's signal for the windows of a batch (each render's channel has its own noise)"""
+    first = list(range(0, len(chosen), per))
+    Xf = torch.stack([chosen[i][0]["Xf"] for i in first])
+    cond = torch.from_numpy(np.stack([chosen[i][0]["cond"] for i in first])).to(device)
+    tail = tailpath.tail_signal(Xf, model.tail_rows(cond), noise[[chosen[i][1] for i in first]], rate)
+    return torch.stack([tail[i // per, s:s + length] for i, s in enumerate(starts)])
 
 
 class Streams:
@@ -284,8 +314,11 @@ class Streams:
 
 
 @torch.no_grad()
-def evaluate(model, renders, device, channels):
-    """ESR over whole renders (all channels), processed in chunks with the state carried on."""
+def evaluate(model, renders, device, channels, noise=None, rate=48000):
+    """
+    ESR and spectral deviation (spectralDeviationDb) over whole renders (all channels), processed in chunks with the
+    state carried on; with a tail path its signal (the channel's noise) is added.
+    """
     model.eval()
     results = []
     for r in renders:
@@ -298,12 +331,16 @@ def evaluate(model, renders, device, channels):
         for i in range(0, x.shape[1], 8192):
             y, state = model(x[:, i:i + 8192].contiguous(), cond, state, w[:, i:i + 8192].contiguous() if w is not None else None)
             outs.append(y)
-        pred = torch.cat(outs, dim=1)[0, :, 0].cpu().numpy()
-        errors = []
+        lstm_pred = torch.cat(outs, dim=1)[0, :, 0]
+        errors, spectral = [], []
         for ch in range(channels):
-            target = r["y"][:, ch]
+            pred = lstm_pred
+            if model.tail:
+                pred = pred + tailpath.tail_signal(r["Xf"][None], model.tail_rows(cond), noise[ch:ch + 1], rate)[0, :pred.shape[0]]
+            target = torch.from_numpy(np.ascontiguousarray(r["y"][:, ch])).to(device)
             errors.append(float(((pred - target) ** 2).sum() / max(float((target ** 2).sum()), target.shape[0] * SILENCE_POWER)))
-        results.append({"id": r["id"], "label": r["label"], "esr": float(np.mean(errors))})
+            spectral.append(tailpath.full_deviation(target, pred, rate))
+        results.append({"id": r["id"], "label": r["label"], "esr": float(np.mean(errors)), "spectralDb": float(np.mean(spectral))})
     model.train()
     return results
 
@@ -337,6 +374,9 @@ def export(model, meta, path, echo_model=None):
     if echo_model is not None:
         # time model (echo.py), and where film() puts wet, feedback and the filters: rows 2·hidden + outputs + 1 … (ECHO_ROWS of them)
         data["echo"] = {**echo_model, "feedbackLimit": ECHO_FEEDBACK_LIMIT, "poleLimit": echopath.POLE_LIMIT, "peakPoints": echopath.PEAK_POINTS}
+    if model.tail:
+        data["tail"] = {"seconds": tailpath.TAIL_SECONDS, "bands": tailpath.BAND_CENTRES, "decayRange": list(tailpath.DECAY_RANGE),
+                        "predelayMax": tailpath.PREDELAY_MAX, "onsetSeconds": tailpath.ONSET_SECONDS}
     with open(path, "w") as f:
         json.dump(data, f)
 
@@ -358,6 +398,7 @@ def main():
     parser.add_argument("--film", type=int, default=1, help="0: knobs only as extra inputs (no FiLM)")
     parser.add_argument("--loss", default="render", help="render: ESR per render power; batch: ESR over the batch")
     parser.add_argument("--echo", type=int, default=1, help="0: no echo path even where the renders show one")
+    parser.add_argument("--tail", type=int, default=1, help="0: no tail path even where the renders keep a reverb tail")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -378,7 +419,19 @@ def main():
         if args.mode == "stream":
             emit("info", message="the echo path trains on windows, not streams")
             args.mode = "windows"
-    model = Model(len(data["selected"]), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None).to(device)
+    # an echo path already holds the long memory of a delay: the tail path is for what decays diffusely
+    tail = bool(args.tail) and echo_model is None and tailpath.analyse(data, emit)
+    noise = None
+    if tail:
+        noise = torch.from_numpy(tailpath.band_noise(data["rate"], channels)).to(device)
+        for r in data["renders"]:
+            if "Xf" not in r:
+                r["Xf"] = torch.fft.rfft(torch.from_numpy(r["x"]).to(device), tailpath.NFFT)
+        if args.mode == "stream":
+            emit("info", message="the tail path trains on windows, not streams")
+            args.mode = "windows"
+    model = Model(len(data["selected"]), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None, tail=tail).to(device)
+    rate = data["rate"]
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     started = time.time()
     budget = args.minutes * 60
@@ -406,7 +459,7 @@ def main():
             pred, state = model(x, c, state)
             p, t = pred, y
         else:
-            per = ECHO_WINDOWS_PER_RENDER if model.echo else 1
+            per = ECHO_WINDOWS_PER_RENDER if model.echo or model.tail else 1
             x, y, c, power, chosen, starts = batches(train, channels, args.window, args.warmup, args.batch, rng, per)
             x, y, c, power = (torch.from_numpy(a).to(device) for a in (x, y, c, power))
             w = echo_windows(model, chosen, starts, x.shape[1], per, device) if model.echo else None
@@ -414,6 +467,10 @@ def main():
             p, t = pred[:, args.warmup:], y[:, args.warmup:]
         base = esr(p, t, power).mean() if args.loss == "render" else ((emphasis(p) - emphasis(t)) ** 2).sum() / ((emphasis(t) ** 2).sum() + 1e-8)
         loss = base + (args.stft * stft_loss(p[..., 0], t[..., 0]) if args.stft > 0 else 0.0)
+        if model.tail and streams is None:
+            # the tail learns phase-blind, on top of what the LSTM already gives (held fixed for this term)
+            tail_part = tail_windows(model, chosen, starts, x.shape[1], per, noise, rate, device)[:, args.warmup:]
+            loss = loss + tailpath.LOSS_WEIGHT * tailpath.deviation(t[..., 0], p[..., 0].detach() + tail_part, rate).mean()
         if not torch.isfinite(loss):
             # diverged: back to the last good state with half the learning rate (a fresh optimiser state too)
             resets += 1
@@ -442,25 +499,29 @@ def main():
         if step % 50 == 0:
             emit("progress", step=step, steps=total or 0, seconds=round(elapsed), budget=round(budget), loss=float(loss))
         if step % 500 == 0 and validate:
-            score = float(np.mean([v["esr"] for v in evaluate(model, validate, device, channels)]))
+            checked = evaluate(model, validate, device, channels, noise, rate)
+            # with a tail the sample error does not see whether the tail is right: the spectral deviation decides
+            score = float(np.mean([v["spectralDb" if model.tail else "esr"] for v in checked]))
             if score < best:
                 best, best_state = score, {k: v.detach().clone() for k, v in model.state_dict().items()}
-            emit("validation", step=step, seconds=round(elapsed), esr=score)
+            emit("validation", step=step, seconds=round(elapsed), esr=float(np.mean([v["esr"] for v in checked])), spectralDb=float(np.mean([v["spectralDb"] for v in checked])))
 
     if best_state is not None:
-        final = float(np.mean([v["esr"] for v in evaluate(model, validate, device, channels)]))
+        final = float(np.mean([v["spectralDb" if model.tail else "esr"] for v in evaluate(model, validate, device, channels, noise, rate)]))
         if not final <= best:  # (also when the last state gives NaN)
             model.load_state_dict(best_state)
-    train_results = evaluate(model, train, device, channels)
-    validate_results = evaluate(model, validate, device, channels)
+    train_results = evaluate(model, train, device, channels, noise, rate)
+    validate_results = evaluate(model, validate, device, channels, noise, rate)
     path = os.path.join(args.out, "model.json")
     export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"]}, path, echo_model)
     if os.environ.get("VCH_NEURAL_DEBUG"):
         for r in sorted(train_results + validate_results, key=lambda r: r["esr"]):
-            emit("info", message=f"{r['id']} {r['label']}: ESR {r['esr']:.4f}")
+            emit("info", message=f"{r['id']} {r['label']}: ESR {r['esr']:.4f} spectrum {r['spectralDb']:.2f} dB")
     emit("result", model=path, steps=step, seconds=round(time.time() - started),
          trainEsr=float(np.mean([r["esr"] for r in train_results])),
          validateEsr=float(np.mean([r["esr"] for r in validate_results])) if validate_results else None,
+         trainSpectralDb=float(np.mean([r["spectralDb"] for r in train_results])),
+         validateSpectralDb=float(np.mean([r["spectralDb"] for r in validate_results])) if validate_results else None,
          worst=sorted(validate_results or train_results, key=lambda r: -r["esr"])[:5])
 
 

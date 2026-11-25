@@ -19,6 +19,8 @@ export interface NeuralVerifyReport {
   outliers: number;
   /** how far the sound is off, phase-blind (spectralDeviationDb: third-octave levels over time, dB) */
   spectralDb?: { mean: number; median: number };
+  /** the clone has a reverb tail (noise): judged by spectralDb, not by the error sample by sample */
+  phaseBlind?: boolean;
   train?: number;
   validate?: number;
   worst: { label: string; esr: number }[];
@@ -124,6 +126,7 @@ export async function verifyNeuralClone(
       median: median(rows.map((r) => r.esr)),
       outliers: rows.filter((r) => r.esr >= NEURAL_OUTLIER_ESR).length,
       spectralDb: { mean: mean(spectral)!, median: median(spectral) },
+      ...(model.tail ? { phaseBlind: true } : {}),
       ...(train !== undefined ? { train } : {}),
       ...(validate !== undefined ? { validate } : {}),
       worst: [...rows].sort((a, b) => b.esr - a.esr).slice(0, 5).map((r) => ({ label: r.label, esr: r.esr })),

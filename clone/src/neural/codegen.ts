@@ -26,6 +26,11 @@ export interface NeuralModel {
    * one value per position (the first left out) – on the sample or log scale. The LSTM then has a second input (the
    * echo), and film() 12 more rows after the level: wet, feedback, input biquad and loop biquad (5 rows each).
    */
+  /**
+   * Tail path (dsp/neural/reverb.py): the input convolved with decaying octave-band noise; film() has 2·bands + 1 more
+   * rows after the echo path's: gain per band, decay per band, predelay.
+   */
+  tail?: { seconds: number; bands: number[]; decayRange: [number, number]; predelayMax: number; onsetSeconds: number };
   echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number };
 }
 
@@ -138,7 +143,8 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
   const filmRows = model.film.W2.length;
   const echoRows = model.echo ? ECHO_ROWS : 0;
-  const expected = model.echo ? [2 * H + model.outputs + 1 + echoRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
+  const tailRows = model.tail ? 2 * model.tail.bands.length + 1 : 0;
+  const expected = model.echo || model.tail ? [2 * H + model.outputs + 1 + echoRows + tailRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
   if (!expected.includes(filmRows)) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${expected.join(" or ")}`);
   const filmLevel = filmRows >= 2 * H + model.outputs + 1;
 
@@ -168,6 +174,14 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr float echoFeedbackLimit = ${cppNumber(Math.fround(model.echo?.feedbackLimit ?? 0))}f;`,
     `inline constexpr float echoPoleLimit = ${cppNumber(Math.fround(model.echo?.poleLimit ?? 0))}f;`,
     `inline constexpr int echoPeakPoints = ${model.echo?.peakPoints ?? 2};`,
+    `inline constexpr bool tailPath = ${model.tail ? "true" : "false"};`,
+    `inline constexpr int tailRowCount = ${tailRows};`,
+    `inline constexpr int tailBandCount = ${model.tail?.bands.length ?? 1};`,
+    `inline constexpr double tailBandCentres[${model.tail?.bands.length ?? 1}] = { ${(model.tail?.bands ?? [1000]).map(cppNumber).join(", ")} };`,
+    `inline constexpr double tailSeconds = ${cppNumber(model.tail?.seconds ?? 0)};`,
+    `inline constexpr float tailDecayRange[2] = { ${(model.tail?.decayRange ?? [0.01, 1]).map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+    `inline constexpr float tailPredelayMax = ${cppNumber(Math.fround(model.tail?.predelayMax ?? 0))}f;`,
+    `inline constexpr double tailOnsetSeconds = ${cppNumber(model.tail?.onsetSeconds ?? 0.0005)};`,
     `inline const float lstmWc[${Math.max(1, C * gates)}] = { ${C ? floats(wc) : "0.0f"} };`,
     `inline const float lstmB[${gates}] = { ${floats(model.lstm.b)} };`,
     `inline const float lstmU[${gates * H}] = { ${floats(uRows)} };`,

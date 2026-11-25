@@ -381,11 +381,26 @@ vst-cloner/
      training; delay engine 3.41 / 4.80 dB). No echo path found for gxts9, gx_compressor, ZamGate, gx_tremolo,
      gx_chorus, MVerb. Even fitted to a single setting the structure leaves 17–27 % on the worst ZamDelay settings,
      spread over the whole render (dry path included) – the rest is not the echo time
-   - Open: GxChorus network stays at its starting point (validation 0.1855 over the whole run)
+   - Tail path ✔ (25 Nov) – reverb tails: where the impulse responses keep a decay after 100 ms that lies 10 dB above
+     the same span before the impulse (a distortion's or compressor's unexplained part spreads over both: gxts9,
+     gx_compressor, ZamGate, gx_tremolo, gx_chorus 0 %, MVerb 82 % of the renders), the network gets a tail: the input
+     convolved with decaying octave-band noise (6 s, each channel its own noise), level and decay per band and the
+     predelay from FiLM. The LSTM keeps learning sample by sample; the tail learns from a phase-blind loss on
+     third-octave levels of LSTM + tail (as spectralDeviationDb), and the best state is chosen by that. The clone
+     convolves without latency (direct FIR for the first 512 samples, overlap-save partitions after), rebuilds the
+     impulse on a thread when the knobs move and refuses one ordered before a reset (the host's last block before a
+     reset moves the knobs part of the way: 4.48 instead of 3.00 dB). ~2.5 % of a core for stereo. Such clones are
+     judged by the spectral deviation (spectralVerdict). MVerb, same 433 settings, typical / mean: network 5.31 /
+     5.56 → 2.83 / 3.00 dB (6 min), reverb engine 2.51 / 2.81 dB
+   - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
+     whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
+     engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
+     settings smear the impulse response over 10–90 ms (deconvolved peaks below 0.03)
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
      initial state, not a parameter), ZamComp (attack/release of a compressor, 21 %), wow/flutter/hiss of gxtape cannot match
      sample by sample
-   - Open: long memory of reverb tails and LFO modulation; stereo effects that treat the channels
+   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path; echo and tail path together (a delay
+     into a reverb); the verification renders mono, so the tail's stereo width is not measured; stereo effects that treat the channels
      differently (one network for both channels now); plugins with more than 24 controls; hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
      the class clones

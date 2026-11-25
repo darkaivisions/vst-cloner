@@ -17,6 +17,16 @@ CloneProcessor::CloneProcessor()
     }
 }
 
+CloneProcessor::~CloneProcessor()
+{
+    tailBuilder.stopThread (2000);
+}
+
+void CloneProcessor::releaseResources()
+{
+    tailBuilder.stopThread (2000);
+}
+
 bool CloneProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto& out = layouts.getMainOutputChannelSet();
@@ -32,6 +42,16 @@ void CloneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     for (auto& adapter : adapters)
         adapter.prepare (sampleRate, clonemodel::trainedSampleRate, std::max (samplesPerBlock, chunkSize));
     setLatencySamples (resample ? adapters[0].latency() : 0);
+    if constexpr (clonemodel::tailPath)
+    {
+        tailBuilder.stopThread (2000);
+        for (size_t ch = 0; ch < tails.size(); ++ch)
+        {
+            tails[ch].prepare (sampleRate, clonemodel::trainedSampleRate, (unsigned) ch + 1);
+            tailDelay[ch].assign ((size_t) std::max (1, resample ? adapters[0].latency() : 0), 0.0f);
+        }
+        tailBuilder.startThread();
+    }
     reset();
 }
 
@@ -41,6 +61,15 @@ void CloneProcessor::reset()
         channel.reset();
     for (auto& adapter : adapters)
         adapter.reset();
+    if constexpr (clonemodel::tailPath)
+    {
+        ++tailGeneration;
+        for (auto& tail : tails)
+            tail.reset (tailGeneration);
+        for (auto& line : tailDelay)
+            std::fill (line.begin(), line.end(), 0.0f);
+        tailDelayPosition = 0;
+    }
     initialised = false;
 }
 
@@ -61,6 +90,10 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         knobs = target;
         computed = target;
         vch::computeConditions (knobs.data(), conditions);
+        // the first block plays the tail of these settings from its first sample (offline renders)
+        if constexpr (clonemodel::tailPath)
+            for (auto& tail : tails)
+                tail.use (tail.build (vch::tailConditions (conditions.tailRows.data())));
         initialised = true;
     }
 
@@ -83,18 +116,47 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         {
             computed = knobs;
             vch::computeConditions (knobs.data(), conditions);
+            if constexpr (clonemodel::tailPath)
+                tailBuilder.post (vch::tailConditions (conditions.tailRows.data()), tailGeneration);
         }
 
         for (int ch = 0; ch < channels; ++ch)
         {
             auto* data = buffer.getWritePointer (ch) + start;
             auto& state = channelState[(size_t) ch];
-            if (resample)
+            if constexpr (clonemodel::tailPath)
+            {
+                // the tail runs at the host's rate on the input, beside the network
+                std::array<float, chunkSize> tail {};
+                auto& line = tailDelay[(size_t) ch];
+                const int delay = (int) line.size();
+                for (int i = 0; i < n; ++i)
+                {
+                    float x = data[i];
+                    if (resample)
+                    {
+                        const int at = (tailDelayPosition + i) % delay;
+                        std::swap (x, line[(size_t) at]);
+                    }
+                    tail[(size_t) i] = tails[(size_t) ch].process (x);
+                }
+                if (resample)
+                    adapters[(size_t) ch].process (data, n, [&] (float x) { return state.process (x, conditions); });
+                else
+                    for (int i = 0; i < n; ++i)
+                        data[i] = state.process (data[i], conditions);
+                for (int i = 0; i < n; ++i)
+                    data[i] += tail[(size_t) i];
+            }
+            else if (resample)
                 adapters[(size_t) ch].process (data, n, [&] (float x) { return state.process (x, conditions); });
             else
                 for (int i = 0; i < n; ++i)
                     data[i] = state.process (data[i], conditions);
         }
+        if constexpr (clonemodel::tailPath)
+            if (resample)
+                tailDelayPosition = (tailDelayPosition + n) % (int) tailDelay[0].size();
     }
 
     for (int ch = channels; ch < buffer.getNumChannels(); ++ch)

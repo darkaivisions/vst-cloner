@@ -72,6 +72,9 @@ export interface NeuralTrainResult {
   model: NeuralModel;
   trainEsr: number;
   validateEsr?: number;
+  /** spectral deviation (dB) of the model's renders, as spectralDeviationDb */
+  trainSpectralDb?: number;
+  validateSpectralDb?: number;
   steps: number;
   seconds: number;
 }
@@ -144,6 +147,8 @@ export async function trainNeural(profile: Profile, options: NeuralTrainOptions)
               modelPath: String(message.model),
               trainEsr: Number(message.trainEsr),
               ...(message.validateEsr !== null && message.validateEsr !== undefined ? { validateEsr: Number(message.validateEsr) } : {}),
+              ...(typeof message.trainSpectralDb === "number" ? { trainSpectralDb: message.trainSpectralDb } : {}),
+              ...(typeof message.validateSpectralDb === "number" ? { validateSpectralDb: message.validateSpectralDb } : {}),
               steps: Number(message.steps),
               seconds: Number(message.seconds),
             };

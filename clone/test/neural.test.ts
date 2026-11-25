@@ -4,7 +4,7 @@ import type { Parameter } from "@vst-cloner/profile";
 import { DEFAULT_PLAN } from "@vst-cloner/capture";
 import { MAX_NEURAL_CONTROLS, NEURAL_SURVEY_POINTS, neuralControls, neuralRenderCounts, neuralSurvey, outputPositions, planNeural } from "../src/neural/plan.ts";
 import { generateNeuralHeader, type NeuralModel } from "../src/neural/codegen.ts";
-import { formatNeuralVerify, neuralReportVerdict, neuralVerdict } from "../src/neural/workflow.ts";
+import { formatNeuralVerify, neuralReportVerdict, neuralVerdict, spectralVerdict } from "../src/neural/workflow.ts";
 import { median } from "../src/neural/verify.ts";
 
 const parameter = (index: number, name: string, extra: Partial<Parameter> = {}): Parameter => ({
@@ -117,6 +117,16 @@ test("universal clone with an echo path: the echo is a second input, its time a 
   assert.match(generateNeuralHeader({ ...model, echo: { ...model.echo!, scale: "log" } }, parameters, "Test").header, /return std::exp/);
   assert.throws(() => generateNeuralHeader({ ...model, echo: { ...model.echo!, weights: [1, 2] } }, parameters, "Test"), /echo time model/);
   assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test"), /FiLM output/);
+});
+
+test("a clone with a reverb tail is judged by how it sounds, not sample by sample", () => {
+  assert.equal(spectralVerdict(0.9), "excellent");
+  assert.equal(spectralVerdict(2.8), "good");
+  assert.equal(spectralVerdict(9.7), "inaccurate");
+  const report = { clone: "x", renders: 2, esr: 1.2, median: 0.9, outliers: 2, spectralDb: { mean: 3.1, median: 2.8 }, worst: [], settings: [] };
+  assert.equal(neuralReportVerdict(report), "inaccurate");
+  assert.equal(neuralReportVerdict({ ...report, phaseBlind: true }), "good");
+  assert.match(formatNeuralVerify({ ...report, phaseBlind: true }).join("\n"), /sound off by 2\.80 dB in the typical setting – good/);
 });
 
 test("universal clone rating: thresholds on the error share", () => {

@@ -50,6 +50,8 @@ namespace vch
         // delay as whole samples + Lagrange weights
         float echoWet = 0.0f, echoFeedback = 0.0f;
         std::array<float, 5> echoIn { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f }, echoLoop { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        // tail path: its film() rows (TailEngine.h reads them)
+        std::array<float, (size_t) std::max (clonemodel::tailRowCount, 1)> tailRows {};
         int echoDelay = 2;
         std::array<float, 4> echoTaps { 0.0f, 1.0f, 0.0f, 0.0f };
     };
@@ -152,6 +154,9 @@ namespace vch
             out.echoTaps = { -f * (f - 1.0f) * (f - 2.0f) / 6.0f, (f + 1.0f) * (f - 1.0f) * (f - 2.0f) / 2.0f,
                              -(f + 1.0f) * f * (f - 2.0f) / 2.0f, (f + 1.0f) * f * (f - 1.0f) / 6.0f };
         }
+        // tail rows follow the level and the echo path's rows
+        for (int r = 0; r < tailRowCount; ++r)
+            out.tailRows[(size_t) r] = film (2 * H + 2 + (echoPath ? 12 : 0) + r);
     }
 
     /** State of one channel. */
