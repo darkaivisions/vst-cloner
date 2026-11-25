@@ -30,6 +30,11 @@ NFFT = 1 << 19
 MIN_SECONDS = 0.02
 # a late peak this far above the median of the late impulse response is an echo
 MIN_STRENGTH = 30.0
+# … and this far above the impulse response 2 … 10 ms either side of it: an echo is a sharp copy, while a filter that
+# rings (a graphic EQ's 32 Hz band) peaks broadly – ZamDelay's echoes stand 8× and more above their surroundings in 99 %
+# of the renders, ZamGEQ31's ringing at most 0.7×
+MIN_SHARPNESS = 3.0
+SHARP_NEAR, SHARP_FAR = 0.002, 0.01
 # knots per continuous control in the time model
 KNOTS = 24
 # rows of film() per biquad: b0, b1, b2 and two reflection coefficients
@@ -45,7 +50,7 @@ MIN_SHARE, MIN_RENDERS = 0.2, 16
 
 
 def detect(x, y, rate):
-    """(lag in samples, strength) of the strongest echo; y: (frames, channels)"""
+    """(lag in samples, strength) of the strongest echo, strength 0 when the peak is not sharp; y: (frames, channels)"""
     X = np.fft.rfft(x, NFFT)
     regular = 1e-3 * np.mean(np.abs(X) ** 2)
     responses = [np.fft.irfft(np.fft.rfft(y[:, ch], NFFT) * np.conj(X) / (np.abs(X) ** 2 + regular), NFFT)[: y.shape[0]] for ch in range(y.shape[1])]
@@ -57,6 +62,10 @@ def detect(x, y, rate):
     k = int(np.argmax(late))
     strength = float(late[k] / (np.median(late) + 1e-12))
     k += start
+    near, far = int(SHARP_NEAR * rate), int(SHARP_FAR * rate)
+    around = np.concatenate([a[max(0, k - far):max(0, k - near)], a[k + near:k + far]])
+    if around.size and a[k] < MIN_SHARPNESS * around.max():
+        strength = 0.0
     return subsample_peak(responses, k), strength
 
 

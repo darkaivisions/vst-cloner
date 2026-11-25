@@ -392,6 +392,17 @@ vst-cloner/
      reset moves the knobs part of the way: 4.48 instead of 3.00 dB). ~2.5 % of a core for stereo. Such clones are
      judged by the spectral deviation (spectralVerdict). MVerb, same 433 settings, typical / mean: network 5.31 /
      5.56 → 2.83 / 3.00 dB (6 min), reverb engine 2.51 / 2.81 dB
+   - Broad batch over 16 plugins after echo + tail path (6 min each, clone vs. original, typical / mean; nbatch3
+     before): gxts9 0.18 / 0.18 % (0.67), gx_tremolo 0.06 / 1.0 %, ZaMaximX2 1.1 / 2.4 %, cheapdist 1.7 / 2.1 % (8.1),
+     gx_bossds1 3.8 / 3.9 %, gxtilttone 6.1 / 6.4 % (9.7), gx_phaser 0.56 / 14.6 %, ZynDistortion 2.3 / 23 %,
+     ZamGate 10 / 43 % (18; validation the same with the code before the echo path, 0.21 / 0.25 both – training noise),
+     gx_chorus 18 / 19 %, gx_compressor 22 / 32 % (33), ZamGEQ31 28 / 29 %, SwankyAmp 58 / 59 % (64); ZamDelay 18 / 31 %
+     (40), spectrum 4.96 / 5.09 dB; MVerb 2.82 / 2.99 dB (spectrum; network before 9.7 dB). Found on the way:
+     ZamGEQ31 got an echo path – the ringing of its 32 Hz band peaks 20–40 ms after the impulse; an echo must now stand
+     3× above the impulse response 2–10 ms either side (ZamDelay ≥ 8× in 99 % of its renders, the EQ ≤ 0.7×).
+     cheapdist trained nothing after step 1000: every gradient was non-finite and skipped without end – 50 in a row
+     now count as a divergence (2.1 instead of 13 %). A clone with a tail reports the sound in every line (mean,
+     unseen combinations, largest deviations) instead of the error sample by sample
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep

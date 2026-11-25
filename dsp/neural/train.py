@@ -111,6 +111,9 @@ SILENCE_POWER = 10 ** (-60 / 10)
 
 # echo path: the feedback stays below this (the same in NeuralEngine.h); film() rows: wet, feedback, two biquads
 ECHO_FEEDBACK_LIMIT = 0.999
+# this many batches in a row with a non-finite gradient count as a divergence: the state itself has gone bad (cheapdist
+# once skipped every batch from step 1000 to the end of its six minutes)
+MAX_SKIPPED = 50
 ECHO_ROWS = 2 + 2 * echopath.BIQUAD_ROWS
 # windows taken from one render in a batch with the echo path: its signal over the whole render costs an FFT, so a
 # batch of 32 windows from 8 renders trains five times faster than one from 32 (ZamDelay: 50 instead of 9 steps/s)
@@ -438,6 +441,7 @@ def main():
     step, best, best_state = 0, math.inf, None
     # last state with a finite loss, and a factor on the learning rate that halves after every divergence
     good_state, lr_scale, resets = {k: v.detach().clone() for k, v in model.state_dict().items()}, 1.0, 0
+    skipped = 0
     total = args.steps or None
     streams = Streams(train, channels, args.batch, args.window // 2, rng) if args.mode == "stream" else None
     state = None
@@ -471,7 +475,7 @@ def main():
             # the tail learns phase-blind, on top of what the LSTM already gives (held fixed for this term)
             tail_part = tail_windows(model, chosen, starts, x.shape[1], per, noise, rate, device)[:, args.warmup:]
             loss = loss + tailpath.LOSS_WEIGHT * tailpath.deviation(t[..., 0], p[..., 0].detach() + tail_part, rate).mean()
-        if not torch.isfinite(loss):
+        if not torch.isfinite(loss) or skipped >= MAX_SKIPPED:
             # diverged: back to the last good state with half the learning rate (a fresh optimiser state too)
             resets += 1
             if resets > 8:
@@ -483,6 +487,7 @@ def main():
             model.load_state_dict(good_state)
             optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
             state = None
+            skipped = 0
             lr_scale *= 0.5
             emit("info", message=f"step {step}: training diverged, continuing from the last good state with a lower learning rate")
             continue
@@ -491,7 +496,9 @@ def main():
         # a non-finite gradient would turn the weights into NaN even after clipping: skip that batch
         if not torch.isfinite(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)):
             optimiser.zero_grad()
+            skipped += 1
             continue
+        skipped = 0
         optimiser.step()
         step += 1
         if step % 200 == 0:

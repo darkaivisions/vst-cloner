@@ -82,10 +82,16 @@ export const neuralReportVerdict = (report: { esr: number; median?: number; phas
   report.phaseBlind && report.spectralDb ? spectralVerdict(report.spectralDb.median) : neuralVerdict(report.median ?? report.esr);
 
 export function formatNeuralVerify(report: NeuralVerifyReport): string[] {
-  const lines = report.phaseBlind && report.spectralDb
-    ? [`Clone vs. original (${report.renders} settings): sound off by ${report.spectralDb.median.toFixed(2)} dB in the typical setting – ${neuralReportVerdict(report)}`,
-      `  error sample by sample (a reverb tail never matches so): typical setting ${percent(report.median)}`]
-    : [`Clone vs. original (${report.renders} settings): typical setting ${percent(report.median)} – ${neuralReportVerdict(report)}`];
+  if (report.phaseBlind && report.spectralDb) {
+    // a reverb tail is noise: the error sample by sample says nothing, so the sound decides every line
+    const lines = [`Clone vs. original (${report.renders} settings): sound off by ${report.spectralDb.median.toFixed(2)} dB in the typical setting – ${neuralReportVerdict(report)}`,
+      `  mean ${report.spectralDb.mean.toFixed(2)} dB`];
+    if (report.validateSpectralDb !== undefined) lines.push(`  of which unseen combinations: ${report.validateSpectralDb.toFixed(2)} dB`);
+    lines.push(`  error sample by sample (a reverb tail never matches so): typical setting ${percent(report.median)}`);
+    lines.push("Largest deviations:", ...report.worst.map((w) => `  ${w.label}: ${w.spectralDb !== undefined ? `${w.spectralDb.toFixed(2)} dB` : percent(w.esr)}`));
+    return lines;
+  }
+  const lines = [`Clone vs. original (${report.renders} settings): typical setting ${percent(report.median)} – ${neuralReportVerdict(report)}`];
   lines.push(`  mean ${percent(report.esr)}` + (report.outliers ? `; ${report.outliers} setting${report.outliers === 1 ? "" : "s"} off by half the signal or more` : ""));
   if (report.spectralDb) lines.push(`  sound (spectrum over time, phase-blind): typical setting ${report.spectralDb.median.toFixed(2)} dB, mean ${report.spectralDb.mean.toFixed(2)} dB`);
   if (report.validate !== undefined) lines.push(`  of which unseen combinations: error ${percent(report.validate)}`);

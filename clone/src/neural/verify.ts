@@ -23,7 +23,10 @@ export interface NeuralVerifyReport {
   phaseBlind?: boolean;
   train?: number;
   validate?: number;
-  worst: { label: string; esr: number }[];
+  /** spectral deviation of the unseen combinations (mean, dB) */
+  validateSpectralDb?: number;
+  /** the settings furthest off: by the error, or by the sound for a phase-blind clone */
+  worst: { label: string; esr: number; spectralDb?: number }[];
   /** error of every setting, in the order of the captures (render id → ESR) */
   settings: { id: string; esr: number }[];
 }
@@ -106,19 +109,21 @@ export async function verifyNeuralClone(
     log("info", `Measuring the clone with ${renders.length} measured settings …`);
     await runHost(["render", join(workDir, "job.json")], host);
 
-    const rows: { id: string; label: string; purpose: string; esr: number }[] = [];
-    const spectral: number[] = [];
+    const rows: { id: string; label: string; purpose: string; esr: number; spectralDb: number }[] = [];
     for (const r of renders) {
       const clone = decodeWav(await readFile(join(workDir, "out", `${r.id}.wav`))).channels[0]!;
       const original = readCapture(profile, r).channels;
       // the clone is mono (one network per channel, the same for both): compared with every channel of the original
       const value = mean(original.map((channel) => esr(channel, clone)))!;
       if (!Number.isFinite(value)) throw new Error(`The clone gives no valid signal (NaN/inf) at "${r.label ?? r.id}"`);
-      spectral.push(mean(original.map((channel) => spectralDeviationDb(channel, clone, sampleRate)))!);
-      rows.push({ id: r.id, label: r.label ?? r.id, purpose: r.purpose ?? "train", esr: value });
+      const spectralDb = mean(original.map((channel) => spectralDeviationDb(channel, clone, sampleRate)))!;
+      rows.push({ id: r.id, label: r.label ?? r.id, purpose: r.purpose ?? "train", esr: value, spectralDb });
     }
     const train = mean(rows.filter((r) => r.purpose === "train").map((r) => r.esr));
     const validate = mean(rows.filter((r) => r.purpose === "validate").map((r) => r.esr));
+    const validateSpectralDb = mean(rows.filter((r) => r.purpose === "validate").map((r) => r.spectralDb));
+    const spectral = rows.map((r) => r.spectralDb);
+    const by = model.tail ? (r: (typeof rows)[number]) => r.spectralDb : (r: (typeof rows)[number]) => r.esr;
     return {
       clone: clonePath,
       renders: rows.length,
@@ -129,7 +134,8 @@ export async function verifyNeuralClone(
       ...(model.tail ? { phaseBlind: true } : {}),
       ...(train !== undefined ? { train } : {}),
       ...(validate !== undefined ? { validate } : {}),
-      worst: [...rows].sort((a, b) => b.esr - a.esr).slice(0, 5).map((r) => ({ label: r.label, esr: r.esr })),
+      ...(validateSpectralDb !== undefined ? { validateSpectralDb } : {}),
+      worst: [...rows].sort((a, b) => by(b) - by(a)).slice(0, 5).map((r) => ({ label: r.label, esr: r.esr, spectralDb: r.spectralDb })),
       settings: rows.map((r) => ({ id: r.id, esr: Math.round(r.esr * 1e5) / 1e5 })),
     };
   } finally {

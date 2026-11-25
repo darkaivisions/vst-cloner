@@ -126,7 +126,12 @@ test("a clone with a reverb tail is judged by how it sounds, not sample by sampl
   const report = { clone: "x", renders: 2, esr: 1.2, median: 0.9, outliers: 2, spectralDb: { mean: 3.1, median: 2.8 }, worst: [], settings: [] };
   assert.equal(neuralReportVerdict(report), "inaccurate");
   assert.equal(neuralReportVerdict({ ...report, phaseBlind: true }), "good");
-  assert.match(formatNeuralVerify({ ...report, phaseBlind: true }).join("\n"), /sound off by 2\.80 dB in the typical setting – good/);
+  const text = formatNeuralVerify({ ...report, phaseBlind: true, validateSpectralDb: 3.4, worst: [{ label: "setting 7", esr: 2.5, spectralDb: 6.1 }] }).join("\n");
+  assert.match(text, /sound off by 2\.80 dB in the typical setting – good/);
+  assert.match(text, /mean 3\.10 dB\n  of which unseen combinations: 3\.40 dB/);
+  assert.match(text, /setting 7: 6\.10 dB/);
+  // the error sample by sample is only a side note
+  assert.doesNotMatch(text, /mean [\d.]+ %/);
 });
 
 test("universal clone rating: thresholds on the error share", () => {
