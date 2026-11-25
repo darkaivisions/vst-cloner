@@ -90,6 +90,33 @@ test("universal clone header: weights in the engine's layout, conditioning input
   assert.match(stepped.header, /case 0:[\s\S]*mid\[\] = \{ 0\.10000000149011\d*f, 0\.60000002384185\d*f \}[\s\S]*snapPosition \(lo, hi, mid, 2, value\)/);
   assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1) } }, [parameter(3, "Drive")], "Test"), /FiLM output/);
   assert.throws(() => generateNeuralHeader({ ...model, parameters: [3, 4] }, [parameter(3, "Drive"), parameter(4, "Tone")], "Test"), /LSTM input weights/);
+  assert.match(header, /echoPath = false;/);
+});
+
+test("universal clone with an echo path: the echo is a second input, its time a curve per control", () => {
+  const H = 2;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const filmRows = 2 * H + 1 + 1 + 12;
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [3, 4], names: ["Time", "Mode"], hidden: H, inputs: 4, outputs: 1,
+    lstm: { W: [row(1), row(7), row(10), row(20)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1, 0]], b1: [0], W2: Array.from({ length: filmRows }, () => [0]), b2: new Array(filmRows).fill(0) },
+    // constant + 3 knots for Time (the first left out) + 2 positions for Mode (the first left out): 1 + 2 + 1 weights
+    echo: { scale: "linear", kinds: [null, [0, 1]], knots: 3, weights: [100, 50, 200, 4800], maxLag: 5000, feedbackLimit: 0.999, poleLimit: 0.995, peakPoints: 512 },
+  };
+  const parameters = [parameter(3, "Time"), parameter(4, "Mode", { discrete: true, numSteps: 2 })];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /echoPath = true;/);
+  assert.match(header, /lstmWe\[8\] = \{ 7\.0/);
+  assert.match(header, /lstmWc\[16\] = \{ 10\.0/);
+  assert.match(header, /echoMaxLag = 5000;/);
+  assert.match(header, /curve\[3\] = \{ 0\.0f, 50\.0f, 200\.0f \}/);
+  assert.match(header, /value\[2\] = \{ 0\.0f, 4800\.0f \}/);
+  assert.match(header, /return sum;/);
+  assert.match(generateNeuralHeader({ ...model, echo: { ...model.echo!, scale: "log" } }, parameters, "Test").header, /return std::exp/);
+  assert.throws(() => generateNeuralHeader({ ...model, echo: { ...model.echo!, weights: [1, 2] } }, parameters, "Test"), /echo time model/);
+  assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test"), /FiLM output/);
 });
 
 test("universal clone rating: thresholds on the error share", () => {

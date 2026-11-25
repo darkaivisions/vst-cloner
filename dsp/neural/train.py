@@ -26,6 +26,8 @@ import wave
 import numpy as np
 import torch
 
+import echo as echopath
+
 
 def emit(kind, **fields):
     print(json.dumps({"type": kind, **fields}), flush=True)
@@ -106,6 +108,13 @@ LEVEL_LIMIT = 12.0
 # draws the training towards it. The same floor in clone/src/neural/verify.ts.
 SILENCE_POWER = 10 ** (-60 / 10)
 
+# echo path: the feedback stays below this (the same in NeuralEngine.h); film() rows: wet, feedback, two biquads
+ECHO_FEEDBACK_LIMIT = 0.999
+ECHO_ROWS = 2 + 2 * echopath.BIQUAD_ROWS
+# windows taken from one render in a batch with the echo path: its signal over the whole render costs an FFT, so a
+# batch of 32 windows from 8 renders trains five times faster than one from 32 (ZamDelay: 50 instead of 9 steps/s)
+ECHO_WINDOWS_PER_RENDER = 4
+
 
 class Model(torch.nn.Module):
     """
@@ -117,12 +126,15 @@ class Model(torch.nn.Module):
     The knobs only change when a control moves, so the plugin computes film() per block, not per sample.
     """
 
-    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True):
+    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False):
         super().__init__()
         self.use_film = use_film
-        self.lstm = torch.nn.LSTM(1 + conditions, hidden, batch_first=True)
+        # with an echo path (echo.py) the LSTM also hears the echo w(t), and film() sets its wet level, feedback and
+        # two filters: ECHO_ROWS more rows after the level
+        self.echo = echo
+        self.lstm = torch.nn.LSTM(1 + int(echo) + conditions, hidden, batch_first=True)
         self.film1 = torch.nn.Linear(max(1, conditions), film_hidden)
-        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1)
+        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0))
         self.dense = torch.nn.Linear(hidden, outputs)
         self.hidden = hidden
         self.outputs = outputs
@@ -132,24 +144,45 @@ class Model(torch.nn.Module):
         with torch.no_grad():
             self.film2.bias.zero_()
             self.film2.bias[:hidden] = 1.0
-            self.film2.bias[2 * hidden: 2 * hidden + outputs] = 1.0  # dry; the level (last row) starts at 0 dB
+            self.film2.bias[2 * hidden: 2 * hidden + outputs] = 1.0  # dry; the level starts at 0 dB
+            if echo:
+                # both echo filters start as a plain wire (b0 = 1)
+                e = 2 * hidden + outputs + 1
+                self.film2.bias[e + 2] = 1.0
+                self.film2.bias[e + 2 + echopath.BIQUAD_ROWS] = 1.0
 
     def film(self, cond):
         if cond.shape[1] == 0:
             cond = torch.zeros(cond.shape[0], 1, device=cond.device)
         f = self.film2(torch.tanh(self.film1(cond)))
         h, o = self.hidden, self.outputs
-        level = torch.clamp(f[:, 2 * h + o:], -LEVEL_LIMIT, LEVEL_LIMIT)
+        level = torch.clamp(f[:, 2 * h + o: 2 * h + o + 1], -LEVEL_LIMIT, LEVEL_LIMIT)
         return f[:, :h], f[:, h: 2 * h], f[:, 2 * h: 2 * h + o], level
 
-    def forward(self, x, cond, state=None):
-        # x: (batch, time, 1), cond: (batch, cond)
+    def echo_controls(self, cond):
+        """wet level, feedback g (|g| < 1), input and loop filter rows (echo.biquad) of the echo path, per example"""
+        if cond.shape[1] == 0:
+            cond = torch.zeros(cond.shape[0], 1, device=cond.device)
+        f = self.film2(torch.tanh(self.film1(cond)))
+        e = 2 * self.hidden + self.outputs + 1
+        n = echopath.BIQUAD_ROWS
+        return f[:, e], ECHO_FEEDBACK_LIMIT * torch.tanh(f[:, e + 1]), f[:, e + 2: e + 2 + n], f[:, e + 2 + n: e + 2 + 2 * n]
+
+    def echo_signal(self, Xf, lag, cond):
+        _, g, filter_in, filter_loop = self.echo_controls(cond)
+        return echopath.echo_signal(Xf, lag, g, filter_in, filter_loop)
+
+    def forward(self, x, cond, state=None, w=None):
+        # x, w: (batch, time, 1), cond: (batch, cond)
         c = cond.unsqueeze(1).expand(-1, x.shape[1], -1)
-        h, state = self.lstm(torch.cat([x, c], dim=2), state)
+        h, state = self.lstm(torch.cat([x, w, c] if self.echo else [x, c], dim=2), state)
         if not self.use_film:
             return self.dense(h) + x, state
         gamma, beta, dry, level = self.film(cond)
         y = self.dense(gamma.unsqueeze(1) * h + beta.unsqueeze(1)) + dry.unsqueeze(1) * x
+        if self.echo:
+            wet = self.echo_controls(cond)[0]
+            y = y + wet[:, None, None] * w
         return torch.exp(level).unsqueeze(1) * y, state
 
 
@@ -185,12 +218,17 @@ def stft_loss(pred, target):
 # ---- training ---------------------------------------------------------------------------------------------------
 
 
-def batches(renders, channels, window, warmup, batch, rng):
-    """Random windows from random training renders; the first `warmup` samples only settle the state."""
+def batches(renders, channels, window, warmup, batch, rng, per=1):
+    """
+    Random windows from random training renders; the first `warmup` samples only settle the state. `per` windows come
+    from each render (the echo path computes its signal once per render and step). Also returns the renders and the
+    start of every window.
+    """
     length = window + warmup
-    xs, ys, cs, ps = [], [], [], []
-    for _ in range(batch):
-        r = renders[rng.randrange(len(renders))]
+    xs, ys, cs, ps, chosen, starts = [], [], [], [], [], []
+    for i in range(batch):
+        if i % per == 0:
+            r = renders[rng.randrange(len(renders))]
         n = r["x"].shape[0]
         start = rng.randrange(0, max(1, n - length))
         ch = rng.randrange(channels)
@@ -198,7 +236,19 @@ def batches(renders, channels, window, warmup, batch, rng):
         ys.append(r["y"][start:start + length, ch])
         cs.append(r["cond"])
         ps.append(r["power"])
-    return np.stack(xs)[:, :, None], np.stack(ys)[:, :, None], np.stack(cs), np.array(ps, dtype=np.float32)
+        chosen.append(r)
+        starts.append(start)
+    return np.stack(xs)[:, :, None], np.stack(ys)[:, :, None], np.stack(cs), np.array(ps, dtype=np.float32), chosen, starts
+
+
+def echo_windows(model, chosen, starts, length, per, device):
+    """the echo path's signal for the windows of a batch: computed over each render once, then cut"""
+    first = list(range(0, len(chosen), per))
+    Xf = torch.stack([chosen[i]["Xf"] for i in first])
+    lag = torch.tensor([chosen[i]["lag"] for i in first], device=device, dtype=torch.float32)
+    cond = torch.from_numpy(np.stack([chosen[i]["cond"] for i in first])).to(device)
+    w = model.echo_signal(Xf, lag, cond)
+    return torch.stack([w[i // per, s:s + length] for i, s in enumerate(starts)])[:, :, None]
 
 
 class Streams:
@@ -241,11 +291,12 @@ def evaluate(model, renders, device, channels):
     for r in renders:
         x = torch.from_numpy(r["x"]).to(device)[None, :, None]
         cond = torch.from_numpy(r["cond"]).to(device)[None]
+        w = model.echo_signal(r["Xf"][None], torch.tensor([r["lag"]], device=device, dtype=torch.float32), cond)[:, :x.shape[1], None] if model.echo else None
         state = None
         outs = []
         # (cuDNN refuses very long sequences: chunks of 8192 with the state carried on give the same result)
         for i in range(0, x.shape[1], 8192):
-            y, state = model(x[:, i:i + 8192].contiguous(), cond, state)
+            y, state = model(x[:, i:i + 8192].contiguous(), cond, state, w[:, i:i + 8192].contiguous() if w is not None else None)
             outs.append(y)
         pred = torch.cat(outs, dim=1)[0, :, 0].cpu().numpy()
         errors = []
@@ -257,7 +308,7 @@ def evaluate(model, renders, device, channels):
     return results
 
 
-def export(model, meta, path):
+def export(model, meta, path, echo_model=None):
     """Weights in RTNeural's layout: LSTM W (in×4h), U (h×4h), b (4h, input + recurrent bias), gate order i f g o."""
     lstm, dense = model.lstm, model.dense
     hidden = lstm.hidden_size
@@ -283,6 +334,9 @@ def export(model, meta, path):
             "b2": model.film2.bias.detach().cpu().numpy().tolist(),
         },
     }
+    if echo_model is not None:
+        # time model (echo.py), and where film() puts wet, feedback and the filters: rows 2·hidden + outputs + 1 … (ECHO_ROWS of them)
+        data["echo"] = {**echo_model, "feedbackLimit": ECHO_FEEDBACK_LIMIT, "poleLimit": echopath.POLE_LIMIT, "peakPoints": echopath.PEAK_POINTS}
     with open(path, "w") as f:
         json.dump(data, f)
 
@@ -303,6 +357,7 @@ def main():
     parser.add_argument("--mode", default="windows", help="stream: whole renders in consecutive chunks (state carried); windows: random short windows")
     parser.add_argument("--film", type=int, default=1, help="0: knobs only as extra inputs (no FiLM)")
     parser.add_argument("--loss", default="render", help="render: ESR per render power; batch: ESR over the batch")
+    parser.add_argument("--echo", type=int, default=1, help="0: no echo path even where the renders show one")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -317,7 +372,13 @@ def main():
     validate = [r for r in data["renders"] if r["purpose"] == "validate"]
     emit("info", message=f"{len(train)} training and {len(validate)} validation renders, {len(data['selected'])} controls ({', '.join(data['names'])}), {channels} channel(s)")
 
-    model = Model(len(data["selected"]), args.hidden, 1, use_film=bool(args.film)).to(device)
+    echo_model = echopath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], emit) if args.echo else None
+    if echo_model is not None:
+        echopath.spectra(data["renders"], device)
+        if args.mode == "stream":
+            emit("info", message="the echo path trains on windows, not streams")
+            args.mode = "windows"
+    model = Model(len(data["selected"]), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None).to(device)
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     started = time.time()
     budget = args.minutes * 60
@@ -345,9 +406,11 @@ def main():
             pred, state = model(x, c, state)
             p, t = pred, y
         else:
-            x, y, c, power = batches(train, channels, args.window, args.warmup, args.batch, rng)
+            per = ECHO_WINDOWS_PER_RENDER if model.echo else 1
+            x, y, c, power, chosen, starts = batches(train, channels, args.window, args.warmup, args.batch, rng, per)
             x, y, c, power = (torch.from_numpy(a).to(device) for a in (x, y, c, power))
-            pred, _ = model(x, c)
+            w = echo_windows(model, chosen, starts, x.shape[1], per, device) if model.echo else None
+            pred, _ = model(x, c, None, w)
             p, t = pred[:, args.warmup:], y[:, args.warmup:]
         base = esr(p, t, power).mean() if args.loss == "render" else ((emphasis(p) - emphasis(t)) ** 2).sum() / ((emphasis(t) ** 2).sum() + 1e-8)
         loss = base + (args.stft * stft_loss(p[..., 0], t[..., 0]) if args.stft > 0 else 0.0)
@@ -391,7 +454,7 @@ def main():
     train_results = evaluate(model, train, device, channels)
     validate_results = evaluate(model, validate, device, channels)
     path = os.path.join(args.out, "model.json")
-    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"]}, path)
+    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"]}, path, echo_model)
     if os.environ.get("VCH_NEURAL_DEBUG"):
         for r in sorted(train_results + validate_results, key=lambda r: r["esr"]):
             emit("info", message=f"{r['id']} {r['label']}: ESR {r['esr']:.4f}")

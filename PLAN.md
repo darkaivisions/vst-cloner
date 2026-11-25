@@ -370,10 +370,22 @@ vst-cloner/
      (third-octave levels in 85 ms frames, phase-blind, 40 dB floor: gxts9 at 0.65 % ESR shows 0.9 dB); the ESR
      prefers a network that leaves out the echoes. ZamDelay: delay engine 6.6 dB vs. network 13.2 dB, MVerb:
      reverb engine 3.3 vs. 9.7 dB, GxChorus: modulation engine 1.8 vs. 2.2 dB
+   - Echo path ✔ (25 Nov) – long delays the LSTM cannot remember: the impulse response of every render (deconvolution,
+     the input is known) gives the echo time; a robust additive model (a curve per control, on the sample or log scale)
+     explains it from the knobs and leaves out renders it does not fit (ZamDelay: 289 of 401, the rest wrap their buffer
+     above ~5.5 s; median 0.4 samples off). Where it explains at least a fifth of the renders, the network gets a
+     feedback delay W = Hin·D·X / (1 − g·Hloop·D) – time from that model, wet, feedback and two biquads from FiLM –
+     computed over the whole render in the frequency domain in training (4-point Lagrange delay, as in the clone),
+     an extra LSTM input and added to the output; the clone runs the same recursion. ZamDelay, same 433 settings,
+     typical / mean: spectrum 6.75 / 6.17 → 5.09 / 5.23 dB, error 32.9 / 40.3 → 18.5 / 30.9 % (6 instead of 20 min of
+     training; delay engine 3.41 / 4.80 dB). No echo path found for gxts9, gx_compressor, ZamGate, gx_tremolo,
+     gx_chorus, MVerb. Even fitted to a single setting the structure leaves 17–27 % on the worst ZamDelay settings,
+     spread over the whole render (dry path included) – the rest is not the echo time
+   - Open: GxChorus network stays at its starting point (validation 0.1855 over the whole run)
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
      initial state, not a parameter), ZamComp (attack/release of a compressor, 21 %), wow/flutter/hiss of gxtape cannot match
      sample by sample
-   - Open: long memory (reverb tails, long delays) and LFO modulation; stereo effects that treat the channels
+   - Open: long memory of reverb tails and LFO modulation; stereo effects that treat the channels
      differently (one network for both channels now); plugins with more than 24 controls; hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
      the class clones

@@ -11,12 +11,20 @@
 // The knobs change only when a control moves, so their part of the gates, film() and the folded output weights
 // (exp(level) · dense ⊙ gamma, exp(level) · (dense·beta + denseB), exp(level) · dry) are computed per block in
 // computeConditions(), not per sample. Models from before the level row (filmLevel = false) leave it at 0 dB.
+//
+// Echo path (echoPath, dsp/neural/echo.py): a feedback delay whose time the knobs set through echoLag(), and whose
+// wet level, feedback g, input filter Hin and loop filter Hloop (biquads) are more rows of film():
+//   w(t) = u(t − lag),   u(t) = Hin(x)(t) + g · Hloop(w)(t)          (W = Hin·D·X / (1 − g·Hloop·D))
+// Hloop is scaled to a peak gain of at most 1 on echoPeakPoints frequencies, as in training. w is a second input of
+// the LSTM (lstmWe) and is added to the output; the delay reads between samples with the same 4-point Lagrange
+// interpolation the training uses.
 
 #include "CloneModel.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <vector>
 
 // The per-sample step is compiled twice on Linux (GCC/Clang): with AVX2 and for any x86-64 CPU; the loader picks
 // the AVX2 version where the CPU has it (2.2 % instead of 4.6 % of a core per channel at 64 units).
@@ -38,7 +46,22 @@ namespace vch
         std::array<float, H> outWeight {};    // dense ⊙ gamma
         float outBias = 0.0f;                 // dense·beta + denseB
         float dry = 1.0f;
+        // echo path: wet level (with the output gain), feedback (with the loop filter's scale), biquads b0 b1 b2 a1 a2,
+        // delay as whole samples + Lagrange weights
+        float echoWet = 0.0f, echoFeedback = 0.0f;
+        std::array<float, 5> echoIn { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f }, echoLoop { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+        int echoDelay = 2;
+        std::array<float, 4> echoTaps { 0.0f, 1.0f, 0.0f, 0.0f };
     };
+
+    /** smallest power of two that holds the longest echo and the interpolation taps */
+    constexpr int echoBufferSize()
+    {
+        int n = 16;
+        while (n < clonemodel::echoMaxLag + 8)
+            n *= 2;
+        return n;
+    }
 
     /**
      * tanh as a rational function (Padé 7/6, clamped): about 10× cheaper than std::tanh, error below 1e-4 – far
@@ -97,6 +120,38 @@ namespace vch
             w *= gain;
         out.outBias = bias * gain;
         out.dry = film (2 * H) * gain;
+
+        if constexpr (echoPath)
+        {
+            out.echoWet = film (2 * H + 2) * gain;
+            // biquad from five rows: numerator, then reflection coefficients (poles inside the unit circle)
+            auto biquad = [&] (int row)
+            {
+                const float k1 = echoPoleLimit * std::tanh (film (row + 3));
+                const float k2 = echoPoleLimit * std::tanh (film (row + 4));
+                return std::array<float, 5> { film (row), film (row + 1), film (row + 2), k1 * (1.0f + k2), k2 };
+            };
+            out.echoIn = biquad (2 * H + 4);
+            out.echoLoop = biquad (2 * H + 9);
+            // the loop never gains: its filter scaled to a peak of at most 1 (on the same frequencies as in training)
+            float peak = 1.0f;
+            const auto& l = out.echoLoop;
+            for (int i = 0; i < echoPeakPoints; ++i)
+            {
+                const double w = 3.14159265358979323846 * i / (echoPeakPoints - 1);
+                const double c1 = std::cos (w), s1 = -std::sin (w), c2 = std::cos (2 * w), s2 = -std::sin (2 * w);
+                const double nr = l[0] + l[1] * c1 + l[2] * c2, ni = l[1] * s1 + l[2] * s2;
+                const double dr = 1.0 + l[3] * c1 + l[4] * c2, di = l[3] * s1 + l[4] * s2;
+                peak = std::max (peak, (float) std::sqrt ((nr * nr + ni * ni) / (dr * dr + di * di)));
+            }
+            out.echoFeedback = echoFeedbackLimit * std::tanh (film (2 * H + 3)) / peak;
+            const float lag = std::clamp (echoLag (knobs), 2.0f, (float) echoMaxLag);
+            const float whole = std::floor (lag);
+            const float f = lag - whole;
+            out.echoDelay = (int) whole;
+            out.echoTaps = { -f * (f - 1.0f) * (f - 2.0f) / 6.0f, (f + 1.0f) * (f - 1.0f) * (f - 2.0f) / 2.0f,
+                             -(f + 1.0f) * f * (f - 2.0f) / 2.0f, (f + 1.0f) * f * (f - 1.0f) / 6.0f };
+        }
     }
 
     /** State of one channel. */
@@ -104,22 +159,58 @@ namespace vch
     {
         std::array<float, H> h {}, c {};
         std::array<float, 4 * H> gates {};
+        // echo path: u(t) of the last echoBufferSize() samples, states of the two biquads (transposed direct form II)
+        std::vector<float> echoLine = std::vector<float> (clonemodel::echoPath ? (size_t) echoBufferSize() : 0, 0.0f);
+        int echoWrite = 0;
+        std::array<float, 2> inState {}, loopState {};
+
+        static float biquad (const std::array<float, 5>& f, std::array<float, 2>& z, float v)
+        {
+            const float y = f[0] * v + z[0];
+            z[0] = f[1] * v - f[3] * y + z[1];
+            z[1] = f[2] * v - f[4] * y;
+            return y;
+        }
 
         void reset()
         {
             h.fill (0.0f);
             c.fill (0.0f);
+            std::fill (echoLine.begin(), echoLine.end(), 0.0f);
+            echoWrite = 0;
+            inState = {};
+            loopState = {};
         }
 
-        float process (float x, const NeuralConditions& k) { return step (h.data(), c.data(), gates.data(), x, k); }
+        float process (float x, const NeuralConditions& k)
+        {
+            if constexpr (! clonemodel::echoPath)
+                return step (h.data(), c.data(), gates.data(), x, 0.0f, k);
+            else
+            {
+                constexpr int mask = echoBufferSize() - 1;
+                const float* line = echoLine.data();
+                float delayed = 0.0f;
+                for (int t = 0; t < 4; ++t)
+                    delayed += k.echoTaps[(size_t) t] * line[(echoWrite - (k.echoDelay - 1 + t)) & mask];
+                const float y = step (h.data(), c.data(), gates.data(), x, delayed, k) + k.echoWet * delayed;
+                echoLine[(size_t) echoWrite] = biquad (k.echoIn, inState, x) + k.echoFeedback * biquad (k.echoLoop, loopState, delayed);
+                echoWrite = (echoWrite + 1) & mask;
+                return y;
+            }
+        }
 
     private:
         // (the three arrays never overlap – __restrict lets the loops vectorise without overlap checks)
-        static VCH_MULTIVERSION float step (float* __restrict h, float* __restrict c, float* __restrict g, float x, const NeuralConditions& k)
+        static VCH_MULTIVERSION float step (float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn, const NeuralConditions& k)
         {
             using namespace clonemodel;
-            for (int j = 0; j < 4 * H; ++j)
-                g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x;
+            if constexpr (echoPath)
+                for (int j = 0; j < 4 * H; ++j)
+                    g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x + lstmWe[j] * echoIn;
+            else
+                for (int j = 0; j < 4 * H; ++j)
+                    g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x;
             // gates += U·h as a sum of columns: every inner loop runs over contiguous gate rows and vectorises
             // (a dot product per gate would not – the compiler may not reorder its additions)
             for (int i = 0; i < H; ++i)

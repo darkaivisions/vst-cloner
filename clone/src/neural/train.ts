@@ -77,7 +77,7 @@ export interface NeuralTrainResult {
 }
 
 /** Writes what train.py reads (an extracted profile: JSON files, the regenerated input, the captures). */
-async function extractForTraining(profile: Profile, dir: string): Promise<void> {
+export async function extractForTraining(profile: Profile, dir: string): Promise<void> {
   await mkdir(join(dir, "captures"), { recursive: true });
   await writeFile(join(dir, "manifest.json"), JSON.stringify(profile.manifest));
   await writeFile(join(dir, "parameters.json"), JSON.stringify(profile.parameters));

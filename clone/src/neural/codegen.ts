@@ -20,6 +20,60 @@ export interface NeuralModel {
   film: { W1: number[][]; b1: number[]; W2: number[][]; b2: number[] };
   /** per conditioning input: positions of a control that moves in steps (the network saw their middles), or null */
   positions?: ({ values: number[]; bounds: [number, number][] } | null)[];
+  /**
+   * Echo path (dsp/neural/echo.py): a feedback delay whose time follows the knobs through an additive model – a
+   * constant, per continuous control a curve through `knots` points (the first left out), per control with positions
+   * one value per position (the first left out) – on the sample or log scale. The LSTM then has a second input (the
+   * echo), and film() 12 more rows after the level: wet, feedback, input biquad and loop biquad (5 rows each).
+   */
+  echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number };
+}
+
+/** film() rows of the echo path: wet, feedback, two biquads of five rows (ECHO_ROWS in train.py) */
+const ECHO_ROWS = 12;
+
+/** C++ function giving the echo time (samples at the trained rate) for the knobs, as echo.py's predict(). */
+function echoLines(model: NeuralModel): string[] {
+  const echo = model.echo;
+  if (!echo) return ["inline float echoLag (const float*) { return 0.0f; }"];
+  const lines = [
+    "// echo time in samples at the trained rate: a curve per control (dsp/neural/echo.py)",
+    "inline float echoLag (const float* knobs)",
+    "{",
+    `    float sum = ${cppNumber(Math.fround(echo.weights[0]!))}f;`,
+  ];
+  let column = 1;
+  echo.kinds.forEach((kind, c) => {
+    if (kind === null) {
+      const curve = [0, ...echo.weights.slice(column, column + echo.knots - 1)];
+      column += echo.knots - 1;
+      lines.push(
+        "    {",
+        `        static constexpr float curve[${echo.knots}] = { ${curve.map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+        `        const float v = std::clamp (knobs[${c}], 0.0f, 1.0f) * ${echo.knots - 1}.0f;`,
+        `        const int k = std::min ((int) v, ${echo.knots - 2});`,
+        "        const float f = v - (float) k;",
+        "        sum += curve[k] * (1.0f - f) + curve[k + 1] * f;",
+        "    }",
+      );
+    } else {
+      const values = [0, ...echo.weights.slice(column, column + kind.length - 1)];
+      column += kind.length - 1;
+      lines.push(
+        "    {",
+        `        static constexpr float at[${kind.length}] = { ${kind.map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+        `        static constexpr float value[${kind.length}] = { ${values.map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+        "        int best = 0;",
+        `        for (int i = 1; i < ${kind.length}; ++i)`,
+        `            if (std::abs (knobs[${c}] - at[i]) < std::abs (knobs[${c}] - at[best])) best = i;`,
+        "        sum += value[best];",
+        "    }",
+      );
+    }
+  });
+  if (column !== echo.weights.length) throw new Error(`model.json: the echo time model has ${echo.weights.length} weights, expected ${column}`);
+  lines.push(`    return ${echo.scale === "log" ? "std::exp (std::clamp (sum, -50.0f, 50.0f))" : "sum"};`, "}");
+  return lines;
 }
 
 /** C++ function that maps a conditioning input to the middle of its position, as train.py's snap() does. */
@@ -73,20 +127,27 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   const C = model.parameters.length;
   const gates = 4 * H;
   const W = model.lstm.W;
-  if (W.length !== 1 + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + C}×${gates}`);
+  // inputs: the sample, the echo (with an echo path), the knobs
+  const echoInputs = model.echo ? 1 : 0;
+  if (W.length !== 1 + echoInputs + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + C}×${gates}`);
   // U is hidden × 4·hidden (h_k → gate j): kept like that, the engine adds one such row per h component
   const uRows = model.lstm.U.flat();
   // knob weights: Wc[c][j]
-  const wc = W.slice(1).flat();
+  const wc = W.slice(1 + echoInputs).flat();
   const filmHidden = model.film.W1.length;
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
   const filmRows = model.film.W2.length;
-  if (filmRows !== 2 * H + model.outputs && filmRows !== 2 * H + model.outputs + 1) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${2 * H + model.outputs} or ${2 * H + model.outputs + 1}`);
-  const filmLevel = filmRows === 2 * H + model.outputs + 1;
+  const echoRows = model.echo ? ECHO_ROWS : 0;
+  const expected = model.echo ? [2 * H + model.outputs + 1 + echoRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
+  if (!expected.includes(filmRows)) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${expected.join(" or ")}`);
+  const filmLevel = filmRows >= 2 * H + model.outputs + 1;
 
   const lines = [
     "// Generated by vst-cloner – do not edit.",
     "#pragma once",
+    "",
+    "#include <algorithm>",
+    "#include <cmath>",
     "",
     "namespace clonemodel",
     "{",
@@ -101,6 +162,12 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `// clone parameter of each network input: ${model.names.join(", ").replace(/[\r\n]/g, " ")}`,
     `inline constexpr int conditionParams[${Math.max(1, C)}] = { ${C ? model.parameters.map((i) => cloneIndex.get(i) ?? 0).join(", ") : "0"} };`,
     `inline const float lstmWx[${gates}] = { ${floats(W[0]!)} };`,
+    `inline constexpr bool echoPath = ${model.echo ? "true" : "false"};`,
+    `inline const float lstmWe[${gates}] = { ${model.echo ? floats(W[1]!) : floats(new Array(gates).fill(0))} };`,
+    `inline constexpr int echoMaxLag = ${model.echo ? Math.max(16, Math.ceil(model.echo.maxLag)) : 0};`,
+    `inline constexpr float echoFeedbackLimit = ${cppNumber(Math.fround(model.echo?.feedbackLimit ?? 0))}f;`,
+    `inline constexpr float echoPoleLimit = ${cppNumber(Math.fround(model.echo?.poleLimit ?? 0))}f;`,
+    `inline constexpr int echoPeakPoints = ${model.echo?.peakPoints ?? 2};`,
     `inline const float lstmWc[${Math.max(1, C * gates)}] = { ${C ? floats(wc) : "0.0f"} };`,
     `inline const float lstmB[${gates}] = { ${floats(model.lstm.b)} };`,
     `inline const float lstmU[${gates * H}] = { ${floats(uRows)} };`,
@@ -111,6 +178,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline const float filmW2[${model.film.W2.flat().length}] = { ${floats(model.film.W2.flat())} };`,
     `inline const float filmB2[${model.film.b2.length}] = { ${floats(model.film.b2)} };`,
     ...snapLines(model),
+    ...echoLines(model),
     "} // namespace clonemodel",
     "",
   ];
