@@ -279,9 +279,9 @@ def echo_windows(model, chosen, starts, length, per, device):
 def tail_windows(model, chosen, starts, length, per, noise, rate, device):
     """the tail path's signal for the windows of a batch (each render's channel has its own noise)"""
     first = list(range(0, len(chosen), per))
-    Xf = torch.stack([chosen[i][0]["Xf"] for i in first])
+    Xt = torch.stack([chosen[i][0]["Xt"] for i in first])
     cond = torch.from_numpy(np.stack([chosen[i][0]["cond"] for i in first])).to(device)
-    tail = tailpath.tail_signal(Xf, model.tail_rows(cond), noise[[chosen[i][1] for i in first]], rate)
+    tail = tailpath.tail_signal(Xt, model.tail_rows(cond), noise[[chosen[i][1] for i in first]], rate)
     return torch.stack([tail[i // per, s:s + length] for i, s in enumerate(starts)])
 
 
@@ -340,7 +340,7 @@ def evaluate(model, renders, device, channels, noise=None, rate=48000):
         for ch in range(channels):
             pred = lstm_pred
             if model.tail:
-                pred = pred + tailpath.tail_signal(r["Xf"][None], model.tail_rows(cond), noise[ch:ch + 1], rate)[0, :pred.shape[0]]
+                pred = pred + tailpath.tail_signal(r["Xt"][None], model.tail_rows(cond), noise[ch:ch + 1], rate)[0, :pred.shape[0]]
             target = torch.from_numpy(np.ascontiguousarray(r["y"][:, ch])).to(device)
             errors.append(float(((pred - target) ** 2).sum() / max(float((target ** 2).sum()), target.shape[0] * SILENCE_POWER)))
             spectral.append(tailpath.full_deviation(target, pred, rate))
@@ -425,14 +425,15 @@ def main():
         if args.mode == "stream":
             emit("info", message="the echo path trains on windows, not streams")
             args.mode = "windows"
-    # an echo path already holds the long memory of a delay: the tail path is for what decays diffusely
-    tail = bool(args.tail) and echo_model is None and tailpath.analyse(data, emit)
+    # both can be there (a delay into a reverb): a delay's echoes alone rarely pass the tail check (ZamDelay: 6 of 51
+    # sampled renders, a fifth needed), a delay into a reverb does (20 of 51)
+    tail = bool(args.tail) and tailpath.analyse(data, emit)
     noise = None
     if tail:
         noise = torch.from_numpy(tailpath.band_noise(data["rate"], channels)).to(device)
         for r in data["renders"]:
-            if "Xf" not in r:
-                r["Xf"] = torch.fft.rfft(torch.from_numpy(r["x"]).to(device), tailpath.NFFT)
+            # the tail's own spectrum of the input (a longer FFT than the echo path's Xf)
+            r["Xt"] = torch.fft.rfft(torch.from_numpy(r["x"]).to(device), tailpath.NFFT)
         if args.mode == "stream":
             emit("info", message="the tail path trains on windows, not streams")
             args.mode = "windows"

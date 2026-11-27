@@ -410,6 +410,11 @@ vst-cloner/
      the error ratio's silence floor (bands below a −60 dBFS signal − 40 dB count as silence). MVerb clone, typical /
      mean / unseen: 2.82 / 2.99 / 3.02 → 2.67 / 2.74 / 2.93 dB (reverb engine 2.51 / 2.81); gain at 0 still the
      largest deviation (23 instead of 39 dB)
+   - Echo and tail together ✔ – the tail path no longer waits for the echo path to be absent: a delay's echoes alone
+     rarely pass the tail check (ZamDelay: 10 of 67 sampled renders, a fifth needed), a delay into a reverb does. The
+     tail keeps its own spectrum of the input (a longer FFT than the echo path's). Synthetic test (no installed plugin
+     has both; vch-host renders one plugin): ZamDelay's renders into a reverb whose decay its LPF sets, 6 min, unseen
+     combinations: echo path alone 5.49 dB, echo + tail 4.36 dB; the clone built from it 4.35 dB (C++ = Python)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
@@ -417,8 +422,7 @@ vst-cloner/
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
      initial state, not a parameter), ZamComp (attack/release of a compressor, 21 %), wow/flutter/hiss of gxtape cannot match
      sample by sample
-   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path; echo and tail path together (a delay
-     into a reverb); the verification renders mono, so the tail's stereo width is not measured; stereo effects that treat the channels
+   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path; the verification renders mono, so the tail's stereo width is not measured; stereo effects that treat the channels
      differently (one network for both channels now); plugins with more than 24 controls; hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
      the class clones
