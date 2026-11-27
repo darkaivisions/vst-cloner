@@ -3,7 +3,7 @@
 // Tail path of the universal clone (dsp/neural/reverb.py): the input convolved with decaying octave-band noise whose
 // level and decay per band and whose predelay the knobs set (rows of film()):
 //
-//   h(t) = Σ_b exp(gain_b) · exp(−(t − pre) / decay_b) · onset(t − pre) · n_b(t)
+//   h(t) = amount · Σ_b exp(gain_b) · exp(−(t − pre) / decay_b) · onset(t − pre) · n_b(t)
 //
 // The noise is generated at the host's rate (each channel its own), so the tail needs no resampling; h is scaled by
 // √(trained rate / host rate) to keep the tail's energy. The convolution has no latency: the first partition of h is
@@ -31,6 +31,8 @@ namespace vch
     {
         std::array<float, (size_t) tailBands> gain {}, decay {};
         float predelay = 0.0f;
+        /** linear factor on the whole tail (1 for models from before the amount row) */
+        float amount = 1.0f;
     };
 
     inline TailConditions tailConditions (const float* rows)
@@ -45,6 +47,8 @@ namespace vch
             out.decay[(size_t) b] = std::exp (lo + (hi - lo) * sigmoid (rows[tailBands + b]));
         }
         out.predelay = tailPredelayMax * sigmoid (rows[2 * tailBands]);
+        if constexpr (tailAmount)
+            out.amount = rows[2 * tailBands + 1];
         return out;
     }
 
@@ -159,11 +163,11 @@ namespace vch
             for (int b = 0; b < tailBands; ++b)
             {
                 const float* n = noise.data() + (size_t) b * (size_t) length;
-                double level = std::exp ((double) k.gain[(size_t) b]) * energyScale;
+                double level = std::exp ((double) k.gain[(size_t) b]) * energyScale * k.amount;
                 // the envelope starts at the predelay (between samples: the fraction decays first)
                 const double factor = std::exp (-1.0 / ((double) k.decay[(size_t) b] * rate));
                 level *= std::exp (-((double) start - k.predelay * rate) / ((double) k.decay[(size_t) b] * rate));
-                for (int i = start; i < length && level > 1e-9; ++i)
+                for (int i = start; i < length && std::abs (level) > 1e-9; ++i)
                 {
                     h[(size_t) i] += (float) level * n[i];
                     level *= factor;

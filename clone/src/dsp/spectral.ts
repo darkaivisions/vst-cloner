@@ -9,6 +9,14 @@ const CENTRES = Array.from({ length: 25 }, (_, i) => 63 * 2 ** (i / 3));
  * of clones that differ (ZamDelay, MVerb: class engine vs. network) stays the same.
  */
 const FLOOR_DB = 40;
+/**
+ * The floor lies FLOOR_DB below the loudest band, but at least below that of a signal at this mean-square level
+ * (dBFS) – the silence floor of the error-to-signal ratio. Otherwise an original that is all but silent (MVerb with its
+ * gain at 0: −82 dBFS) makes any residual noise of the clone a deviation of 39 dB that dominates the mean.
+ */
+const SILENCE_DB = -60;
+/** energy of one third-octave band holding a sine of mean square p in a Hann-windowed frame (one-sided spectrum) */
+const sineBandEnergy = (p: number) => (3 * p * FRAME * FRAME) / 16;
 
 function bandEnergies(signal: Float32Array, sampleRate: number): Float64Array[] {
   const window = Float64Array.from({ length: FRAME }, (_, i) => 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / FRAME));
@@ -42,7 +50,7 @@ export function spectralDeviationDb(original: Float32Array, clone: Float32Array,
   let loudest = 0;
   for (const frame of a) for (const e of frame) loudest = Math.max(loudest, e);
   if (loudest === 0) return 0;
-  const floor = loudest * 10 ** (-FLOOR_DB / 10);
+  const floor = Math.max(loudest, sineBandEnergy(10 ** (SILENCE_DB / 10))) * 10 ** (-FLOOR_DB / 10);
   let sum = 0, count = 0;
   for (let f = 0; f < a.length; f++) {
     for (let k = 0; k < CENTRES.length; k++) {

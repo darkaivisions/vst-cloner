@@ -6,7 +6,7 @@ If the impulse responses of the renders (deconvolution, see echo.py) keep a diff
 network gets a tail: the input convolved with decaying noise, one octave band of noise per band, whose level and
 decay time per band and whose predelay the knobs set through the FiLM network:
 
-    h(t) = Σ_b exp(gain_b) · exp(−(t − pre) / decay_b) · onset(t − pre) · n_b(t)
+    h(t) = amount · Σ_b exp(gain_b) · exp(−(t − pre) / decay_b) · onset(t − pre) · n_b(t)
 
 Each channel has noise of its own (a stereo original's tail is decorrelated). The LSTM still learns the sample-exact
 part with the error-to-signal ratio; the tail learns from a phase-blind loss on third-octave levels of short frames of
@@ -25,8 +25,11 @@ TAIL_SECONDS = 6.0
 # octave bands of the noise: centres 31.25 Hz … 16 kHz
 BAND_CENTRES = [31.25 * 2 ** i for i in range(10)]
 BANDS = len(BAND_CENTRES)
-# film() rows: gain per band, decay per band, predelay
-ROWS = 2 * BANDS + 1
+# film() rows: gain per band, decay per band, predelay, amount. The amount is a linear factor on the whole tail: a
+# volume control that silences the plugin (MVerb's gain at 0: −82 dBFS) needs the tail at zero, which band gains on a
+# log scale reach only at −∞ – a smooth FiLM net left them 8 dB down and the tail at −36 dBFS there. A linear factor
+# goes to zero as easily as the network's dry row.
+ROWS = 2 * BANDS + 2
 # the tail's onset rises over about this long (seconds) – no click at the predelay
 ONSET_SECONDS = 0.0005
 # decay time per band (e-folding, seconds) and predelay are kept within these
@@ -40,9 +43,14 @@ MIN_SHARE = 0.2
 # phase-blind loss: frames and third-octave bands as spectralDeviationDb, with frames short enough for a window
 FRAME = 2048
 FLOOR_DB = 40.0
+# … but at least below a signal at this mean-square level (as SILENCE_DB in spectral.ts)
+SILENCE_DB = -60.0
 CENTRES = [63 * 2 ** (i / 3) for i in range(25)]
-# weight of the phase-blind loss (dB) next to the error-to-signal ratio
-LOSS_WEIGHT = 0.05
+# weight of the phase-blind loss (dB) next to the error-to-signal ratio. The gradient is clipped as a whole, and a reverb's
+# error sample by sample stays large (MVerb: ESR ≈ 2), so with 0.05 the tail got too little of it to follow a volume
+# control (MVerb, 6 min, training / unseen: 0.05 → 2.80 / 2.81 dB, gain at 0 off by 34 dB; 0.5 → 2.60 / 2.79 dB and
+# 24 dB; 2.0 → 2.95 / 3.02 dB)
+LOSS_WEIGHT = 0.5
 
 
 def has_tail(x, y, rate):
@@ -95,21 +103,24 @@ def band_noise(rate, channels, seed=0):
 
 
 def controls(rows):
-    """film() rows (B, ROWS) → gain (B, BANDS, natural log), decay (B, BANDS, seconds), predelay (B, seconds)"""
+    """
+    film() rows (B, ROWS) → gain (B, BANDS, natural log), decay (B, BANDS, seconds), predelay (B, seconds), amount (B,
+    linear)
+    """
     lo, hi = math.log(DECAY_RANGE[0]), math.log(DECAY_RANGE[1])
     decay = torch.exp(lo + (hi - lo) * torch.sigmoid(rows[:, BANDS:2 * BANDS]))
     predelay = PREDELAY_MAX * torch.sigmoid(rows[:, 2 * BANDS])
-    return rows[:, :BANDS], decay, predelay
+    return rows[:, :BANDS], decay, predelay, rows[:, 2 * BANDS + 1]
 
 
 def impulse(rows, noise, rate):
     """tails (B, length) from film() rows (B, ROWS) and the noise of each example's channel (B, BANDS, length)"""
-    gain, decay, predelay = controls(rows)
+    gain, decay, predelay, amount = controls(rows)
     t = torch.arange(noise.shape[-1], device=noise.device, dtype=torch.float32) / rate
     since = t[None] - predelay[:, None]
     onset = torch.clamp(since / ONSET_SECONDS, 0.0, 1.0)
     envelope = torch.exp(gain[:, :, None] - torch.clamp(since, min=0.0)[:, None] / decay[:, :, None])
-    return (envelope * noise).sum(dim=1) * onset
+    return (envelope * noise).sum(dim=1) * onset * amount[:, None]
 
 
 def tail_signal(Xf, rows, noise, rate):
@@ -141,9 +152,17 @@ def band_levels(signal, rate, frame, hop):
     return (S.real ** 2 + S.imag ** 2) @ band_matrix(rate, frame, signal.device)
 
 
-def compare_levels(a, b):
-    """mean level difference in dB of the bands audible in either (the floor FLOOR_DB below the loudest of a)"""
-    floor = torch.clamp(a.amax(dim=(1, 2), keepdim=True), min=1e-12) * 10 ** (-FLOOR_DB / 10)
+def silent_band(frame):
+    """energy of one third-octave band holding a sine at SILENCE_DB in a Hann-windowed frame (as sineBandEnergy)"""
+    return 3 * 10 ** (SILENCE_DB / 10) * frame * frame / 16
+
+
+def compare_levels(a, b, frame):
+    """
+    mean level difference in dB of the bands audible in either (the floor FLOOR_DB below the loudest band of a, or below
+    a signal at SILENCE_DB if a is quieter)
+    """
+    floor = torch.clamp(a.amax(dim=(1, 2), keepdim=True), min=silent_band(frame)) * 10 ** (-FLOOR_DB / 10)
     mask = ((a >= floor) | (b >= floor)).float()
     d = (10 * torch.log10(torch.maximum(a, floor) / torch.maximum(b, floor))).abs()
     return (d * mask).sum(dim=(1, 2)) / mask.sum(dim=(1, 2)).clamp(min=1)
@@ -151,9 +170,9 @@ def compare_levels(a, b):
 
 def deviation(target, pred, rate):
     """phase-blind loss per example on short overlapping frames: target, pred (B, time) → (B,) dB"""
-    return compare_levels(band_levels(target, rate, FRAME, FRAME // 2), band_levels(pred, rate, FRAME, FRAME // 2))
+    return compare_levels(band_levels(target, rate, FRAME, FRAME // 2), band_levels(pred, rate, FRAME, FRAME // 2), FRAME)
 
 
 def full_deviation(target, pred, rate):
     """spectralDeviationDb over a whole render (frames of 4096 without overlap): target, pred (time,) → dB"""
-    return float(compare_levels(band_levels(target[None], rate, 4096, 4096), band_levels(pred[None], rate, 4096, 4096))[0])
+    return float(compare_levels(band_levels(target[None], rate, 4096, 4096), band_levels(pred[None], rate, 4096, 4096), 4096)[0])

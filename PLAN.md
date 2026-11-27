@@ -403,6 +403,13 @@ vst-cloner/
      cheapdist trained nothing after step 1000: every gradient was non-finite and skipped without end – 50 in a row
      now count as a divergence (2.1 instead of 13 %). A clone with a tail reports the sound in every line (mean,
      unseen combinations, largest deviations) instead of the error sample by sample
+   - Quiet settings of a reverb clone ✔ – MVerb with its gain at 0 (original −82 dBFS) gave a tail at −36 dBFS: the
+     band gains are on a log scale (silence only at −∞) and the tail got too little of the clipped gradient beside
+     the large sample error. The tail now has a linear amount (a film() row, 1 at the start; `tail.amount` in the
+     model, older models without) and the phase-blind loss weighs 0.5 instead of 0.05. The spectral deviation also has
+     the error ratio's silence floor (bands below a −60 dBFS signal − 40 dB count as silence). MVerb clone, typical /
+     mean / unseen: 2.82 / 2.99 / 3.02 → 2.67 / 2.74 / 2.93 dB (reverb engine 2.51 / 2.81); gain at 0 still the
+     largest deviation (23 instead of 39 dB)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep

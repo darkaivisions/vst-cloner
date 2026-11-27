@@ -119,6 +119,29 @@ test("universal clone with an echo path: the echo is a second input, its time a 
   assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test"), /FiLM output/);
 });
 
+test("universal clone with a tail path: newer models carry a linear amount on the whole tail", () => {
+  const H = 2;
+  const filmRows = 2 * H + 1 + 1 + 21;
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [3], names: ["Gain"], hidden: H, inputs: 2, outputs: 1,
+    lstm: { W: [new Array(4 * H).fill(1), new Array(4 * H).fill(2)], U: [new Array(4 * H).fill(0), new Array(4 * H).fill(0)], b: new Array(4 * H).fill(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1]], b1: [0], W2: Array.from({ length: filmRows }, () => [0]), b2: new Array(filmRows).fill(0) },
+    tail: { seconds: 6, bands: Array.from({ length: 10 }, (_, i) => 31.25 * 2 ** i), decayRange: [0.003, 5], predelayMax: 0.5, onsetSeconds: 0.0005 },
+  };
+  const parameters = [parameter(3, "Gain")];
+  const old = generateNeuralHeader(model, parameters, "Test").header;
+  assert.match(old, /tailPath = true;/);
+  assert.match(old, /tailRowCount = 21;/);
+  assert.match(old, /tailAmount = false;/);
+  const rows = Array.from({ length: filmRows + 1 }, () => [0]);
+  const amount = generateNeuralHeader({ ...model, film: { ...model.film, W2: rows, b2: new Array(filmRows + 1).fill(0) }, tail: { ...model.tail!, amount: true } }, parameters, "Test").header;
+  assert.match(amount, /tailRowCount = 22;/);
+  assert.match(amount, /tailAmount = true;/);
+  // the row count must match
+  assert.throws(() => generateNeuralHeader({ ...model, tail: { ...model.tail!, amount: true } }, parameters, "Test"), /FiLM output/);
+});
+
 test("a clone with a reverb tail is judged by how it sounds, not sample by sample", () => {
   assert.equal(spectralVerdict(0.9), "excellent");
   assert.equal(spectralVerdict(2.8), "good");

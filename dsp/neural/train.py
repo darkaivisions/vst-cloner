@@ -162,6 +162,7 @@ class Model(torch.nn.Module):
                 t = self.tail_row()
                 self.film2.bias[t: t + tailpath.BANDS] = -8.0
                 self.film2.bias[t + 2 * tailpath.BANDS] = -4.0
+                self.film2.bias[t + 2 * tailpath.BANDS + 1] = 1.0  # amount
 
     def tail_row(self):
         return 2 * self.hidden + self.outputs + 1 + (ECHO_ROWS if self.echo else 0)
@@ -379,7 +380,9 @@ def export(model, meta, path, echo_model=None):
         data["echo"] = {**echo_model, "feedbackLimit": ECHO_FEEDBACK_LIMIT, "poleLimit": echopath.POLE_LIMIT, "peakPoints": echopath.PEAK_POINTS}
     if model.tail:
         data["tail"] = {"seconds": tailpath.TAIL_SECONDS, "bands": tailpath.BAND_CENTRES, "decayRange": list(tailpath.DECAY_RANGE),
-                        "predelayMax": tailpath.PREDELAY_MAX, "onsetSeconds": tailpath.ONSET_SECONDS}
+                        "predelayMax": tailpath.PREDELAY_MAX, "onsetSeconds": tailpath.ONSET_SECONDS,
+                        # a linear amount on the whole tail (the last row); models from before have none
+                        "amount": True}
     with open(path, "w") as f:
         json.dump(data, f)
 

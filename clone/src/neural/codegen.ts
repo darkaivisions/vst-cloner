@@ -30,7 +30,8 @@ export interface NeuralModel {
    * Tail path (dsp/neural/reverb.py): the input convolved with decaying octave-band noise; film() has 2·bands + 1 more
    * rows after the echo path's: gain per band, decay per band, predelay.
    */
-  tail?: { seconds: number; bands: number[]; decayRange: [number, number]; predelayMax: number; onsetSeconds: number };
+  /** amount: a linear factor on the whole tail as the last row (models from before have none) */
+  tail?: { seconds: number; bands: number[]; decayRange: [number, number]; predelayMax: number; onsetSeconds: number; amount?: boolean };
   echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number };
 }
 
@@ -143,7 +144,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
   const filmRows = model.film.W2.length;
   const echoRows = model.echo ? ECHO_ROWS : 0;
-  const tailRows = model.tail ? 2 * model.tail.bands.length + 1 : 0;
+  const tailRows = model.tail ? 2 * model.tail.bands.length + 1 + (model.tail.amount ? 1 : 0) : 0;
   const expected = model.echo || model.tail ? [2 * H + model.outputs + 1 + echoRows + tailRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
   if (!expected.includes(filmRows)) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${expected.join(" or ")}`);
   const filmLevel = filmRows >= 2 * H + model.outputs + 1;
@@ -176,6 +177,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr int echoPeakPoints = ${model.echo?.peakPoints ?? 2};`,
     `inline constexpr bool tailPath = ${model.tail ? "true" : "false"};`,
     `inline constexpr int tailRowCount = ${tailRows};`,
+    `inline constexpr bool tailAmount = ${model.tail?.amount ? "true" : "false"};`,
     `inline constexpr int tailBandCount = ${model.tail?.bands.length ?? 1};`,
     `inline constexpr double tailBandCentres[${model.tail?.bands.length ?? 1}] = { ${(model.tail?.bands ?? [1000]).map(cppNumber).join(", ")} };`,
     `inline constexpr double tailSeconds = ${cppNumber(model.tail?.seconds ?? 0)};`,
