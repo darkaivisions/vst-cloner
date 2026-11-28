@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spectralDeviationDb } from "../src/dsp/spectral.ts";
+import { spectralDeviationDb, stereoDeviationDb } from "../src/dsp/spectral.ts";
 import { bestClone, type CloneComparison } from "../src/compare.ts";
 
 const noise = (n: number, seed: number) => {
@@ -20,6 +20,21 @@ test("the spectral deviation ignores the phase but not the level", () => {
   assert.ok(spectralDeviationDb(silent, noise(48000, 3).map((x) => x * 2e-5), 48000) < 0.5);
   // a loud original keeps its own floor 40 dB down
   assert.ok(Math.abs(spectralDeviationDb(a, a.map((x) => x * 0.5), 48000) - 6.02) < 0.05);
+});
+
+test("the stereo deviation sees a narrow tail where the original is wide", () => {
+  const l = noise(48000, 1), r = noise(48000, 2);
+  // wide original (decorrelated channels) vs. a clone with the same noise on both: its side signal is silent
+  assert.ok(stereoDeviationDb([l, r], [l, l], 48000).deviation > 20);
+  // another wide pair with the same spectrum sounds the same
+  assert.ok(stereoDeviationDb([l, r], [noise(48000, 3), noise(48000, 4)], 48000).deviation < 2);
+  // mono original and mono clone: nothing to compare
+  assert.deepEqual(stereoDeviationDb([l], [l, l], 48000), { deviation: 0, bias: 0 });
+  // too narrow shows as a negative bias
+  assert.ok(stereoDeviationDb([l, r], [l, l], 48000).bias < -20);
+  // a difference between the channels 50 dB below the sound is inaudible
+  const tiny = l.map((x, i) => x + 3e-3 * r[i]!);
+  assert.ok(stereoDeviationDb([l], [l, tiny], 48000).deviation < 0.5);
 });
 
 test("the best clone is the one closest in sound", () => {

@@ -415,6 +415,12 @@ vst-cloner/
      tail keeps its own spectrum of the input (a longer FFT than the echo path's). Synthetic test (no installed plugin
      has both; vch-host renders one plugin): ZamDelay's renders into a reverb whose decay its LPF sets, 6 min, unseen
      combinations: echo path alone 5.49 dB, echo + tail 4.36 dB; the clone built from it 4.35 dB (C++ = Python)
+   - Stereo verification ✔ – the clone plays as many channels as the original was captured with and each channel is
+     compared with its own; a new measure compares the side signal (L − R)/2, its floor 40 dB below the original's
+     mid signal, and says whether the clone is wider or narrower. MVerb: its tail is decorrelated (L/R correlation
+     around 0 per octave), like the clone's noise of its own per channel – stereo image 4.21 dB typical, on average
+     as wide as the original (side signal while the music plays: −0.4 dB); sound per channel 2.88 dB. Found on the
+     way: the network leaves a DC offset of about −58 dBFS where the original is silent
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
@@ -422,7 +428,8 @@ vst-cloner/
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
      initial state, not a parameter), ZamComp (attack/release of a compressor, 21 %), wow/flutter/hiss of gxtape cannot match
      sample by sample
-   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path; the verification renders mono, so the tail's stereo width is not measured; stereo effects that treat the channels
+   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path; the network's DC offset on silence;
+     a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
      differently (one network for both channels now); plugins with more than 24 controls; hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
      the class clones

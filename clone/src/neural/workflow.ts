@@ -81,6 +81,15 @@ export function spectralVerdict(db: number): string {
 export const neuralReportVerdict = (report: { esr: number; median?: number; phaseBlind?: boolean; spectralDb?: { median: number } }): string =>
   report.phaseBlind && report.spectralDb ? spectralVerdict(report.spectralDb.median) : neuralVerdict(report.median ?? report.esr);
 
+const stereoWidth = (bias: number) =>
+  Math.abs(bias) < 1 ? "as wide as the original" : `${Math.abs(bias).toFixed(1)} dB ${bias > 0 ? "wider" : "narrower"} on average`;
+
+/** the stereo line of a report: only when one of the two has a stereo image (a mono plugin and its clone show 0 dB) */
+const stereoLine = (report: NeuralVerifyReport): string[] =>
+  report.stereoDb && report.stereoDb.mean >= 0.01
+    ? [`  stereo image (difference left/right, phase-blind): typical setting ${report.stereoDb.median.toFixed(2)} dB, mean ${report.stereoDb.mean.toFixed(2)} dB; the clone ${stereoWidth(report.stereoDb.bias)}`]
+    : [];
+
 export function formatNeuralVerify(report: NeuralVerifyReport): string[] {
   if (report.phaseBlind && report.spectralDb) {
     // a reverb tail is noise: the error sample by sample says nothing, so the sound decides every line
@@ -88,12 +97,14 @@ export function formatNeuralVerify(report: NeuralVerifyReport): string[] {
       `  mean ${report.spectralDb.mean.toFixed(2)} dB`];
     if (report.validateSpectralDb !== undefined) lines.push(`  of which unseen combinations: ${report.validateSpectralDb.toFixed(2)} dB`);
     lines.push(`  error sample by sample (a reverb tail never matches so): typical setting ${percent(report.median)}`);
+    lines.push(...stereoLine(report));
     lines.push("Largest deviations:", ...report.worst.map((w) => `  ${w.label}: ${w.spectralDb !== undefined ? `${w.spectralDb.toFixed(2)} dB` : percent(w.esr)}`));
     return lines;
   }
   const lines = [`Clone vs. original (${report.renders} settings): typical setting ${percent(report.median)} – ${neuralReportVerdict(report)}`];
   lines.push(`  mean ${percent(report.esr)}` + (report.outliers ? `; ${report.outliers} setting${report.outliers === 1 ? "" : "s"} off by half the signal or more` : ""));
   if (report.spectralDb) lines.push(`  sound (spectrum over time, phase-blind): typical setting ${report.spectralDb.median.toFixed(2)} dB, mean ${report.spectralDb.mean.toFixed(2)} dB`);
+  lines.push(...stereoLine(report));
   if (report.validate !== undefined) lines.push(`  of which unseen combinations: error ${percent(report.validate)}`);
   lines.push("Largest deviations:", ...report.worst.map((w) => `  ${w.label}: ${percent(w.esr)}`));
   return lines;

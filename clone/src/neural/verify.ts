@@ -6,7 +6,7 @@ import { decodeWav, readCapture, encodeWav, type Profile } from "@vst-cloner/pro
 import type { Logger } from "../build.ts";
 import { cloneValue, dynamicsCloneParameters } from "../dynamics/params.ts";
 import type { NeuralModel } from "./codegen.ts";
-import { spectralDeviationDb } from "../dsp/spectral.ts";
+import { spectralDeviationDb, stereoDeviationDb } from "../dsp/spectral.ts";
 
 export interface NeuralVerifyReport {
   clone: string;
@@ -19,6 +19,8 @@ export interface NeuralVerifyReport {
   outliers: number;
   /** how far the sound is off, phase-blind (spectralDeviationDb: third-octave levels over time, dB) */
   spectralDb?: { mean: number; median: number };
+  /** how far the stereo image is off (stereoDeviationDb of the side signal, dB); absent for a mono capture */
+  stereoDb?: { mean: number; median: number; /** signed: the clone wider (+) or narrower (−) than the original */ bias: number };
   /** the clone has a reverb tail (noise): judged by spectralDb, not by the error sample by sample */
   phaseBlind?: boolean;
   train?: number;
@@ -83,11 +85,14 @@ export async function verifyNeuralClone(
   }
 
   const renders = profile.captures.renders;
+  // the clone plays as many channels as the original was captured with (the same signal on each), so a tail of noise
+  // that differs per channel shows its width
+  const channels = Math.max(1, Math.min(2, profile.manifest.capture.channels));
   const job: RenderJob = {
     plugin: clonePath,
     sampleRate,
     blockSize: profile.manifest.capture.blockSize,
-    channels: 1,
+    channels,
     prerollSeconds: 0.1,
     tailSeconds: profile.manifest.capture.tailSeconds,
     input: "input.wav",
@@ -104,25 +109,29 @@ export async function verifyNeuralClone(
   const workDir = await mkdtemp(join(tmpdir(), "vch-verify-"));
   try {
     const input = regenerateTestSignal(profile.testSignals).audio.channels[0]!;
-    await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: [input] }));
+    await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: Array.from({ length: channels }, () => input) }));
     await writeFile(join(workDir, "job.json"), JSON.stringify(job));
     log("info", `Measuring the clone with ${renders.length} measured settings …`);
     await runHost(["render", join(workDir, "job.json")], host);
 
-    const rows: { id: string; label: string; purpose: string; esr: number; spectralDb: number }[] = [];
+    const rows: { id: string; label: string; purpose: string; esr: number; spectralDb: number; stereoDb: number; stereoBias: number }[] = [];
     for (const r of renders) {
-      const clone = decodeWav(await readFile(join(workDir, "out", `${r.id}.wav`))).channels[0]!;
-      const original = readCapture(profile, r).channels;
-      // the clone is mono (one network per channel, the same for both): compared with every channel of the original
-      const value = mean(original.map((channel) => esr(channel, clone)))!;
+      const clone = decodeWav(await readFile(join(workDir, "out", `${r.id}.wav`))).channels;
+      const stored = readCapture(profile, r).channels;
+      // a capture stored mono had the same signal on every channel
+      const original = Array.from({ length: channels }, (_, ch) => stored[Math.min(ch, stored.length - 1)]!);
+      const pairs = original.map((channel, ch) => [channel, clone[Math.min(ch, clone.length - 1)]!] as const);
+      const value = mean(pairs.map(([o, c]) => esr(o, c)))!;
       if (!Number.isFinite(value)) throw new Error(`The clone gives no valid signal (NaN/inf) at "${r.label ?? r.id}"`);
-      const spectralDb = mean(original.map((channel) => spectralDeviationDb(channel, clone, sampleRate)))!;
-      rows.push({ id: r.id, label: r.label ?? r.id, purpose: r.purpose ?? "train", esr: value, spectralDb });
+      const spectralDb = mean(pairs.map(([o, c]) => spectralDeviationDb(o, c, sampleRate)))!;
+      const stereo = channels === 2 ? stereoDeviationDb(original, clone, sampleRate) : { deviation: 0, bias: 0 };
+      rows.push({ id: r.id, label: r.label ?? r.id, purpose: r.purpose ?? "train", esr: value, spectralDb, stereoDb: stereo.deviation, stereoBias: stereo.bias });
     }
     const train = mean(rows.filter((r) => r.purpose === "train").map((r) => r.esr));
     const validate = mean(rows.filter((r) => r.purpose === "validate").map((r) => r.esr));
     const validateSpectralDb = mean(rows.filter((r) => r.purpose === "validate").map((r) => r.spectralDb));
     const spectral = rows.map((r) => r.spectralDb);
+    const stereo = rows.map((r) => r.stereoDb);
     const by = model.tail ? (r: (typeof rows)[number]) => r.spectralDb : (r: (typeof rows)[number]) => r.esr;
     return {
       clone: clonePath,
@@ -131,6 +140,7 @@ export async function verifyNeuralClone(
       median: median(rows.map((r) => r.esr)),
       outliers: rows.filter((r) => r.esr >= NEURAL_OUTLIER_ESR).length,
       spectralDb: { mean: mean(spectral)!, median: median(spectral) },
+      ...(channels === 2 ? { stereoDb: { mean: mean(stereo)!, median: median(stereo), bias: mean(rows.map((r) => r.stereoBias))! } } : {}),
       ...(model.tail ? { phaseBlind: true } : {}),
       ...(train !== undefined ? { train } : {}),
       ...(validate !== undefined ? { validate } : {}),

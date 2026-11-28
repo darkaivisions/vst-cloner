@@ -43,22 +43,44 @@ function bandEnergies(signal: Float32Array, sampleRate: number): Float64Array[] 
  * ratio it ignores the phase, so a reverb or chorus that sounds the same but whose diffuse tail differs sample by
  * sample is not counted as wrong; levels, tone and how they develop over time are.
  */
-export function spectralDeviationDb(original: Float32Array, clone: Float32Array, sampleRate: number): number {
+export function spectralDeviationDb(original: Float32Array, clone: Float32Array, sampleRate: number, reference?: Float32Array): number {
+  return levelDifferences(original, clone, sampleRate, reference).deviation;
+}
+
+/** spectralDeviationDb, and the signed mean of the same differences (clone louder than the original: positive) */
+function levelDifferences(original: Float32Array, clone: Float32Array, sampleRate: number, reference?: Float32Array): { deviation: number; bias: number } {
   const n = Math.min(original.length, clone.length);
   const a = bandEnergies(original.subarray(0, n), sampleRate);
   const b = bandEnergies(clone.subarray(0, n), sampleRate);
   let loudest = 0;
   for (const frame of a) for (const e of frame) loudest = Math.max(loudest, e);
-  if (loudest === 0) return 0;
+  if (reference) for (const frame of bandEnergies(reference.subarray(0, n), sampleRate)) for (const e of frame) loudest = Math.max(loudest, e);
   const floor = Math.max(loudest, sineBandEnergy(10 ** (SILENCE_DB / 10))) * 10 ** (-FLOOR_DB / 10);
-  let sum = 0, count = 0;
+  let sum = 0, signed = 0, count = 0;
   for (let f = 0; f < a.length; f++) {
     for (let k = 0; k < CENTRES.length; k++) {
       const x = a[f]![k]!, y = b[f]![k]!;
       if (x < floor && y < floor) continue;
-      sum += Math.abs(10 * Math.log10(Math.max(x, floor) / Math.max(y, floor)));
+      const d = 10 * Math.log10(Math.max(y, floor) / Math.max(x, floor));
+      sum += Math.abs(d);
+      signed += d;
       count++;
     }
   }
-  return count ? sum / count : 0;
+  return count ? { deviation: sum / count, bias: signed / count } : { deviation: 0, bias: 0 };
+}
+
+/**
+ * How far the stereo image is off, in dB: the spectral deviation of the side signal (L − R)/2, its floor set by the
+ * loudest band of the original's mid signal (L + R)/2 – a difference between the channels FLOOR_DB below the sound
+ * itself is inaudible. The bias is the signed mean: positive when the clone is wider. 0 when both are mono; a clone whose reverb tail is the same on both channels while the
+ * original's is wide (decorrelated) shows here, not in the deviation of each channel.
+ */
+export function stereoDeviationDb(original: readonly Float32Array[], clone: readonly Float32Array[], sampleRate: number): { deviation: number; bias: number } {
+  const half = (x: readonly Float32Array[], sign: number) => {
+    const l = x[0]!, r = x[1] ?? x[0]!;
+    const n = Math.min(l.length, r.length);
+    return Float32Array.from({ length: n }, (_, i) => 0.5 * (l[i]! + sign * r[i]!));
+  };
+  return levelDifferences(half(original, -1), half(clone, -1), sampleRate, half(original, 1));
 }
