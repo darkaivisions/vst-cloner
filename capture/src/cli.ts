@@ -140,6 +140,8 @@ function printProgress(event: CaptureProgress): void {
       break;
     case "plan":
       console.error(`Parameters: ${event.parameters}, measured: ${event.selected}, renders: ${event.renders}`);
+      if (event.left) console.error(`Left at their initial value (change the sound least on their own): ${event.left.join(", ")}`);
+      if (event.opposed) console.error(`Left at their initial value (set left and right against each other, which the clone cannot follow): ${event.opposed.join(", ")}`);
       break;
     case "workdir":
       break;

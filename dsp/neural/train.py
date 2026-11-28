@@ -83,6 +83,12 @@ def load_profile(directory):
             "x": xin,
             "y": y.astype(np.float32),  # (frames, channels)
         })
+    # a render whose channels were identical is stored mono: every render gets as many channels as the widest
+    # (master_me's phase and mono switches make some renders stereo and others not)
+    channels = max(r["y"].shape[1] for r in renders)
+    for r in renders:
+        if r["y"].shape[1] < channels:
+            r["y"] = np.repeat(r["y"][:, :1], channels, axis=1)
     names = {p["index"]: p["name"] for p in parameters}
     return {"rate": rate, "selected": selected, "names": [names[i] for i in selected], "renders": renders,
             "positions": [positions.get(i) for i in selected]}

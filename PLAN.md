@@ -424,6 +424,15 @@ vst-cloner/
    - DC blocker ✔ – a high-pass at 0.25 Hz on the clone's output: MVerb's DC where the original is silent −58 → −153
      dBFS, nothing else moved (MVerb 2.88 dB, gxts9 0.18 %); at 1 Hz the phase shift below 20 Hz, where the test
      signal holds 0.6 % of gxts9's energy, raised its error to 0.22 %
+   - More controls ✔ – the network follows up to 32 (was 24): ZamGEQ31 with all 30 bands 27.9 % typical, unseen
+     29.6 % (with 24 bands and six left at 0 dB: 28 / 34 %). A plugin with more: the survey sets every control to a
+     few values besides and keeps the 32 that move the sound most from the initial state; the capture says which stay
+     at their initial value. A control that sets the channels against each other (side stronger than mid with the
+     same signal on both, master_me's phase L/R) is left out for every plugin: one network serves both channels, and
+     with phase L half the renders were 100 % off. Profiles whose renders are partly mono, partly stereo train now
+     (each padded to the widest). master_me (54 controls, a mastering chain): 32 kept – the left-out ones barely act
+     from the initial state (gate times with the gate open, side EQ with L = R); the clone is far off (typical 55 %)
+     because the leveler acts over seconds: training windows reach a loss of 0.04–0.26, whole renders 50 % (two seeds)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
@@ -433,7 +442,7 @@ vst-cloner/
      sample by sample
    - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path;
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
-     differently (one network for both channels now); plugins with more than 24 controls; hard staircase
+     differently (one network for both channels now); hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
      the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)

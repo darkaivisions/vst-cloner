@@ -36,6 +36,38 @@ test("universal plan: the number of controls is capped, more controls get more s
   assert.ok(neuralRenderCounts(100).train <= 800);
 });
 
+test("universal plan: a plugin with more controls than the network follows keeps the ones that change the sound most", () => {
+  const n = MAX_NEURAL_CONTROLS + 6;
+  const many = [...Array.from({ length: n - 1 }, (_, i) => parameter(i, `P${i}`)), parameter(n - 1, "Mode", { discrete: true, numSteps: 3 })];
+  const survey = neuralSurvey(many, { ...DEFAULT_PLAN })!;
+  // continuous controls at every survey point, the selector at its three steps, the initial state last
+  assert.equal(survey.renders.length, (n - 1) * NEURAL_SURVEY_POINTS + 3 + 1);
+  assert.deepEqual(survey.renders.at(-1), []);
+  // the sound: the initial state's output, the first six controls inert, the rest (and the selector) acting
+  const base = Float32Array.from({ length: 256 }, (_, i) => Math.sin(i * 0.3));
+  const outputs = survey.renders.map((values) => {
+    const set = values[0];
+    const acts = set !== undefined && set.index >= 6 && set.value > 0;
+    return acts ? base.map((x) => x * (1 + set.index / 10)) : base;
+  });
+  const effects = survey.effects!(outputs);
+  assert.equal(effects.length, n);
+  const chosen = neuralControls(many, { ...DEFAULT_PLAN, effects }).map((p) => p.index);
+  assert.equal(chosen.length, MAX_NEURAL_CONTROLS);
+  assert.ok(chosen.every((i) => i >= 6));
+  assert.ok(chosen.includes(n - 1));
+  // a phase switch for one channel: the channels against each other, left out however much it changes
+  const right = survey.renders.map((values) => {
+    const set = values[0];
+    return set?.index === n - 1 && set.value === 1 ? base.map((x) => -x) : base;
+  });
+  const split = survey.effects!(outputs, right);
+  assert.deepEqual(split.filter((e) => e.opposed).map((e) => e.index), [n - 1]);
+  assert.ok(!neuralControls(many, { ...DEFAULT_PLAN, effects: split }).some((p) => p.index === n - 1));
+  // without a survey: the first ones
+  assert.deepEqual(neuralControls(many).map((p) => p.index), Array.from({ length: MAX_NEURAL_CONTROLS }, (_, i) => i));
+});
+
 test("universal survey: a control reported as continuous that moves in steps is found, a continuous one is not", () => {
   const xs = Array.from({ length: NEURAL_SURVEY_POINTS }, (_, i) => i / (NEURAL_SURVEY_POINTS - 1));
   const signal = (gain: number) => Float32Array.from({ length: 256 }, (_, i) => gain * Math.sin(i * 0.3));
@@ -50,7 +82,8 @@ test("universal survey: a control reported as continuous that moves in steps is 
   // the survey sets each continuous control at every point; the plan then picks positions at random
   const parameters = [parameter(0, "Type"), parameter(1, "Mode", { discrete: true, numSteps: 3 })];
   const survey = neuralSurvey(parameters, { ...DEFAULT_PLAN })!;
-  assert.equal(survey.renders.length, NEURAL_SURVEY_POINTS);
+  // the selector's three steps and the initial state come after the continuous control's points
+  assert.equal(survey.renders.length, NEURAL_SURVEY_POINTS + 3 + 1);
   const steps = survey.evaluate(selector, new Float32Array(256), 48000);
   assert.deepEqual(steps.map((s) => s.index), [0]);
   const plan = planNeural(parameters, { ...DEFAULT_PLAN, steps });

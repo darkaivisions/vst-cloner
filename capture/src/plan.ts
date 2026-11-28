@@ -24,6 +24,23 @@ export interface PlanOptions {
    * values, an on/off switch) – found by a planner's survey.
    */
   steps?: MeasuredSteps[];
+  /**
+   * How much each control changes the sound on its own, from the initial state (found by a planner's survey): the
+   * universal clone follows the strongest when a plugin has more controls than it can.
+   */
+  effects?: ControlEffect[];
+}
+
+export interface ControlEffect {
+  index: number;
+  /** largest error energy against the initial state's output, relative to it, over the surveyed values */
+  effect: number;
+  /**
+   * At some value the control sets the channels more against each other than alike (the same signal on both
+   * inputs; the side signal stronger than the mid): a phase switch for one channel. A clone with one network for
+   * both channels cannot follow it.
+   */
+  opposed?: boolean;
 }
 
 export interface MeasuredSteps {

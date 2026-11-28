@@ -1,4 +1,4 @@
-import { DEFAULT_PLAN, type CapturePlan, type CapturePlanner, type CaptureSurvey, type FixedValue, type HostInfo, type MeasuredSteps, type PlannedRender, type PlanOptions } from "@vst-cloner/capture";
+import { DEFAULT_PLAN, type CapturePlan, type ControlEffect, type CapturePlanner, type CaptureSurvey, type FixedValue, type HostInfo, type MeasuredSteps, type PlannedRender, type PlanOptions } from "@vst-cloner/capture";
 import type { Parameter } from "@vst-cloner/profile";
 import { IGNORED, parameterPositions, type Positions } from "../dynamics/plan.ts";
 
@@ -9,7 +9,7 @@ import { IGNORED, parameterPositions, type Positions } from "../dynamics/plan.ts
  */
 
 /** controls the network is conditioned on at most; more make random settings too sparse to learn from */
-export const MAX_NEURAL_CONTROLS = 24;
+export const MAX_NEURAL_CONTROLS = 32;
 /** steps of a discrete control up to which a random setting picks a step instead of a continuous value */
 const MAX_STEPS = 64;
 
@@ -32,13 +32,26 @@ export function neuralRenderCounts(controls: number): NeuralPlanOptions {
   return { train: Math.min(800, Math.max(128, 50 * controls)), validate: 32 };
 }
 
-/** Controls the clone follows: automatable, not a meter or bypass, at most MAX_NEURAL_CONTROLS. */
-export function neuralControls(parameters: Parameter[], options: Pick<PlanOptions, "include" | "exclude" | "fixed"> = {}): Parameter[] {
+/** Controls a clone could follow: automatable, not a meter or bypass, not fixed, within include/exclude. */
+function neuralCandidates(parameters: Parameter[], options: Pick<PlanOptions, "include" | "exclude" | "fixed">): Parameter[] {
   const fixed = new Set((options.fixed ?? []).map((f) => f.index));
   return parameters
     .filter((p) => p.automatable && !p.meta && !IGNORED.test(p.name) && !fixed.has(p.index))
-    .filter((p) => (!options.include || options.include.test(p.name)) && !(options.exclude && options.exclude.test(p.name)))
-    .slice(0, MAX_NEURAL_CONTROLS);
+    .filter((p) => (!options.include || options.include.test(p.name)) && !(options.exclude && options.exclude.test(p.name)));
+}
+
+/**
+ * Controls the clone follows, at most MAX_NEURAL_CONTROLS. Left out (at their initial value, in the capture and in the
+ * clone): controls that set the channels against each other (one network serves both channels), and for a plugin with
+ * more controls the ones that change the sound least on their own (both measured by the survey; without it the first).
+ */
+export function neuralControls(parameters: Parameter[], options: Pick<PlanOptions, "include" | "exclude" | "fixed" | "effects"> = {}): Parameter[] {
+  const opposed = new Set((options.effects ?? []).filter((e) => e.opposed).map((e) => e.index));
+  const candidates = neuralCandidates(parameters, options).filter((p) => !opposed.has(p.index));
+  if (candidates.length <= MAX_NEURAL_CONTROLS || !options.effects?.length) return candidates.slice(0, MAX_NEURAL_CONTROLS);
+  const effect = new Map(options.effects.map((e) => [e.index, e.effect]));
+  const strongest = new Set([...candidates].sort((a, b) => (effect.get(b.index) ?? 0) - (effect.get(a.index) ?? 0)).slice(0, MAX_NEURAL_CONTROLS));
+  return candidates.filter((p) => strongest.has(p));
 }
 
 /** xorshift32: same plan for the same seed on every machine */
@@ -120,22 +133,66 @@ export function outputPositions(xs: number[], outputs: Float32Array[]): Measured
   return { index: -1, values: bounds.map(([from, to]) => (from + to) / 2), bounds };
 }
 
+/** values at which the survey sets a control only to see how much it changes the sound (a discrete one: its steps) */
+const EFFECT_POINTS = [0, 0.25, 0.5, 0.75, 1];
+/** controls the survey looks at at most: beyond, a plugin is not an effect the network can learn */
+const MAX_SURVEYED = 128;
+
+function effectValues(p: Parameter): number[] {
+  if (p.discrete && p.numSteps >= 2 && p.numSteps <= EFFECT_POINTS.length) return Array.from({ length: p.numSteps }, (_, i) => i / (p.numSteps - 1));
+  if (p.discrete && p.numSteps >= 2 && p.numSteps <= MAX_STEPS) return EFFECT_POINTS.map((x) => Math.round(x * (p.numSteps - 1)) / (p.numSteps - 1));
+  return EFFECT_POINTS;
+}
+
+/** side energy above this share of the mid's: the channels are more against each other than alike */
+const OPPOSED = 1;
+
+/** the channels of a render set against each other: the side signal (L − R) stronger than the mid (L + R) */
+function opposedChannels(left: Float32Array, right: Float32Array): boolean {
+  let mid = 0, side = 0;
+  for (let i = 0; i < Math.min(left.length, right.length); i++) {
+    mid += (left[i]! + right[i]!) ** 2;
+    side += (left[i]! - right[i]!) ** 2;
+  }
+  // and loud enough to matter (above the −60 dBFS floor of the error measure): not the dither of a silent output
+  return side > OPPOSED * mid && side > 1e-6 * Math.min(left.length, right.length);
+}
+
 /**
- * Survey: every control the network follows that the plugin reports as continuous, without telling value texts, is
- * set to evenly spaced values from the initial state. Selectors among them show as runs of identical outputs.
+ * Survey of every control the network may follow, from the initial state with the same signal on both channels:
+ * - continuous controls without telling value texts at evenly spaced values: selectors among them show as runs of
+ *   identical outputs (`evaluate`);
+ * - the others at a few values (a discrete one: its steps), and the initial state itself: how far each control moves
+ *   the sound ranks them when there are more than the network follows, and one that sets the channels against each
+ *   other is left out (`effects`).
  */
 export function neuralSurvey(parameters: Parameter[], options: PlanOptions): CaptureSurvey | undefined {
-  const candidates = neuralControls(parameters, options).filter((p) => !p.discrete && parameterPositions(p) === undefined);
-  if (candidates.length === 0) return undefined;
+  const all = neuralCandidates(parameters, options).slice(0, MAX_SURVEYED);
+  if (all.length === 0) return undefined;
+  const continuous = all.filter((p) => !p.discrete && parameterPositions(p) === undefined);
+  const others = all.filter((p) => !continuous.includes(p));
   const fixed: FixedValue[] = options.fixed ?? [];
   const xs = Array.from({ length: NEURAL_SURVEY_POINTS }, (_, i) => i / (NEURAL_SURVEY_POINTS - 1));
-  const renders: FixedValue[][] = candidates.flatMap((p) => xs.map((value) => [...fixed, { index: p.index, value }]));
+  // render order: the continuous controls' points, then the others' values, then the initial state
+  const groups = [...continuous.map((p) => ({ p, values: xs })), ...others.map((p) => ({ p, values: effectValues(p) }))];
+  const renders: FixedValue[][] = [...groups.flatMap(({ p, values }) => values.map((value) => [...fixed, { index: p.index, value }])), [...fixed]];
   return {
     renders,
     evaluate(outputs) {
-      return candidates.flatMap((p, k) => {
+      return continuous.flatMap((p, k) => {
         const found = outputPositions(xs, outputs.slice(k * xs.length, (k + 1) * xs.length));
         return found ? [{ ...found, index: p.index }] : [];
+      });
+    },
+    effects(outputs, right) {
+      const base = outputs[outputs.length - 1]!;
+      let at = 0;
+      return groups.map(({ p, values }) => {
+        const range = Array.from({ length: values.length }, (_, k) => at + k);
+        at += values.length;
+        const effect = Math.max(0, ...range.map((i) => difference(base, outputs[i]!)));
+        const opposed = right !== undefined && range.some((i) => opposedChannels(outputs[i]!, right[i]!)) && !opposedChannels(base, right[right.length - 1]!);
+        return { index: p.index, effect, ...(opposed ? { opposed } : {}) };
       });
     },
   };

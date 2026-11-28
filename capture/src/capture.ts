@@ -15,7 +15,7 @@ import {
   type Profile,
 } from "@vst-cloner/profile";
 import { findHost, hostVersion, pluginInfo, runHost, type HostInfo, type HostMessage, type HostRenderMessage, type RenderJob } from "./host.ts";
-import { planCaptures, PlanTooLargeError, resolveFixedValues, type CapturePlan, type FixedValue, type MeasuredSteps, type PlanOptions } from "./plan.ts";
+import { planCaptures, PlanTooLargeError, resolveFixedValues, type CapturePlan, type ControlEffect, type FixedValue, type MeasuredSteps, type PlanOptions } from "./plan.ts";
 import { generateTestSignal, type SignalPreset } from "./signals.ts";
 
 export const GENERATOR = { name: "vst-cloner", version: "0.1.0" };
@@ -54,7 +54,7 @@ export type CaptureProgress =
   /** the plugin was still settling after loading (switch-on thump): renders get a longer pre-roll */
   | { stage: "settle"; prerollSeconds: number }
   | { stage: "survey"; renders: number; stepped: { index: number; positions: number }[] }
-  | { stage: "plan"; parameters: number; selected: number; renders: number }
+  | { stage: "plan"; parameters: number; selected: number; renders: number; /** controls the survey ranked too weak to measure (they stay at their initial value) */ left?: string[]; /** controls that set the channels against each other (also left out) */ opposed?: string[] }
   | { stage: "workdir"; path: string }
   | { stage: "render"; done: number; total: number; id: string; milliseconds: number }
   | { stage: "write"; path: string };
@@ -89,6 +89,11 @@ export interface CaptureSurvey {
   renders: FixedValue[][];
   /** `outputs[i]` is the first channel of render i */
   evaluate(outputs: Float32Array[], input: Float32Array, sampleRate: number): MeasuredSteps[];
+  /**
+   * How much each control changes the sound on its own (returned as `effects` of the plan options); `right[i]` is
+   * the second channel of render i, absent for a mono capture.
+   */
+  effects?(outputs: Float32Array[], right?: Float32Array[]): ControlEffect[];
 }
 
 export interface CaptureProbe {
@@ -279,16 +284,28 @@ export async function capture(options: CaptureOptions): Promise<Profile> {
       await writeFile(join(workDir, "survey.json"), JSON.stringify(surveyJob, null, 2));
       await render(["render", join(workDir, "survey.json")], { hostPath, ...(options.signal ? { signal: options.signal } : {}), onMessage: counted("survey", survey.renders.length) });
       const outputs: Float32Array[] = [];
-      for (let i = 0; i < survey.renders.length; i++) outputs.push(decodeWav(await readFile(join(workDir, "survey", `s${i}.wav`))).channels[0]!);
+      const right: Float32Array[] = [];
+      for (let i = 0; i < survey.renders.length; i++) {
+        const channels = decodeWav(await readFile(join(workDir, "survey", `s${i}.wav`))).channels;
+        outputs.push(channels[0]!);
+        if (channels[1]) right.push(channels[1]);
+      }
       const steps = survey.evaluate(outputs, signal.audio.channels[0]!, options.sampleRate);
       progress({ stage: "survey", renders: survey.renders.length, stepped: steps.map((s) => ({ index: s.index, positions: s.values.length })) });
-      if (steps.length) {
-        planOptions.steps = steps;
+      const effects = survey.effects?.(outputs, right.length === outputs.length ? right : undefined) ?? [];
+      if (effects.length) planOptions.effects = effects;
+      if (steps.length) planOptions.steps = steps;
+      if (steps.length || effects.length) {
         plan = options.planner!.plan(info, planOptions);
         if (plan.renders.length > planOptions.maxRenders) throw new PlanTooLargeError(plan.renders.length, planOptions.maxRenders);
       }
     }
-    progress({ stage: "plan", parameters: info.parameters.length, selected: plan.selected.length, renders: plan.renders.length });
+    const chosen = new Set(plan.selected.map((p) => p.index));
+    const name = (index: number) => info.parameters.find((p) => p.index === index)?.name ?? `#${index}`;
+    const unchosen = (planOptions.effects ?? []).filter((e) => !chosen.has(e.index));
+    const left = unchosen.filter((e) => !e.opposed).map((e) => name(e.index));
+    const opposed = unchosen.filter((e) => e.opposed).map((e) => name(e.index));
+    progress({ stage: "plan", parameters: info.parameters.length, selected: plan.selected.length, renders: plan.renders.length, ...(left.length ? { left } : {}), ...(opposed.length ? { opposed } : {}) });
 
     const job: RenderJob = {
       ...jobBase,
