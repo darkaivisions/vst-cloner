@@ -432,7 +432,10 @@ vst-cloner/
      with phase L half the renders were 100 % off. Profiles whose renders are partly mono, partly stereo train now
      (each padded to the widest). master_me (54 controls, a mastering chain): 32 kept – the left-out ones barely act
      from the initial state (gate times with the gate open, side EQ with L = R); the clone is far off (typical 55 %)
-     because the leveler acts over seconds: training windows reach a loss of 0.04–0.26, whole renders 50 % (two seeds)
+     because the leveler acts over seconds (up to ±60 dB): training windows reach a loss of 0.04–0.26, whole renders
+     50 % (two seeds), and training on whole renders (stream mode) does no better (55 %). Its state outlives a reset
+     (the same setting 40–48 % apart after another one); the repeatability check caught it, every render had a fresh
+     instance
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
