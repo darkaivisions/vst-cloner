@@ -57,6 +57,14 @@ private:
     /** control values follow parameter changes with this time constant (no zipper noise) */
     static constexpr double smoothingSeconds = 0.02;
     static constexpr int chunkSize = 32;
+    /**
+     * High-pass on the output against the network's DC offset (MVerb clone: −58 dBFS where the original is silent).
+     * The test signal holds energy below 20 Hz (gxts9: 0.6 %), so the cutoff is low: at 1 Hz the phase shift there
+     * raised gxts9's error from 0.18 to 0.22 %.
+     */
+    static constexpr double dcCutoffHz = 0.25;
+    float dcPole = 0.99997f;
+    std::array<float, 2> dcIn {}, dcOut {};
 
     std::vector<juce::RangedAudioParameter*> parameters;
     double currentSampleRate = 48000.0;

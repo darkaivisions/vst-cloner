@@ -421,6 +421,9 @@ vst-cloner/
      around 0 per octave), like the clone's noise of its own per channel – stereo image 4.21 dB typical, on average
      as wide as the original (side signal while the music plays: −0.4 dB); sound per channel 2.88 dB. Found on the
      way: the network leaves a DC offset of about −58 dBFS where the original is silent
+   - DC blocker ✔ – a high-pass at 0.25 Hz on the clone's output: MVerb's DC where the original is silent −58 → −153
+     dBFS, nothing else moved (MVerb 2.88 dB, gxts9 0.18 %); at 1 Hz the phase shift below 20 Hz, where the test
+     signal holds 0.6 % of gxts9's energy, raised its error to 0.22 %
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
@@ -428,7 +431,7 @@ vst-cloner/
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
      initial state, not a parameter), ZamComp (attack/release of a compressor, 21 %), wow/flutter/hiss of gxtape cannot match
      sample by sample
-   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path; the network's DC offset on silence;
+   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path;
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
      differently (one network for both channels now); plugins with more than 24 controls; hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with

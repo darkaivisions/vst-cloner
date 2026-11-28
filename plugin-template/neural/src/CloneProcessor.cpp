@@ -42,6 +42,7 @@ void CloneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     for (auto& adapter : adapters)
         adapter.prepare (sampleRate, clonemodel::trainedSampleRate, std::max (samplesPerBlock, chunkSize));
     setLatencySamples (resample ? adapters[0].latency() : 0);
+    dcPole = (float) std::exp (-2.0 * juce::MathConstants<double>::pi * dcCutoffHz / sampleRate);
     if constexpr (clonemodel::tailPath)
     {
         tailBuilder.stopThread (2000);
@@ -61,6 +62,8 @@ void CloneProcessor::reset()
         channel.reset();
     for (auto& adapter : adapters)
         adapter.reset();
+    dcIn = {};
+    dcOut = {};
     if constexpr (clonemodel::tailPath)
     {
         ++tailGeneration;
@@ -153,6 +156,16 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
             else
                 for (int i = 0; i < n; ++i)
                     data[i] = state.process (data[i], conditions);
+
+            // DC blocker: the network leaves a small offset where the original is silent
+            float& x1 = dcIn[(size_t) ch];
+            float& y1 = dcOut[(size_t) ch];
+            for (int i = 0; i < n; ++i)
+            {
+                const float y = data[i] - x1 + dcPole * y1;
+                x1 = data[i];
+                data[i] = y1 = y;
+            }
         }
         if constexpr (clonemodel::tailPath)
             if (resample)
