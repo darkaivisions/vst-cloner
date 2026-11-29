@@ -18,6 +18,10 @@
 // Hloop is scaled to a peak gain of at most 1 on echoPeakPoints frequencies, as in training. w is a second input of
 // the LSTM (lstmWe) and is added to the output; the delay reads between samples with the same 4-point Lagrange
 // interpolation the training uses.
+//
+// Level followers (envelopeFeatures > 0, dsp/neural/envelope.py): more LSTM inputs (lstmWenv) computed from x alone –
+// peak followers in dB with an instant attack and a fixed fall per sample, power followers (one-pole), each scaled
+// as (dB + offset) / scale – so the network hears the level over a compressor's attack and release (up to seconds).
 
 #include "CloneModel.h"
 
@@ -39,6 +43,7 @@ namespace vch
     constexpr int H = clonemodel::hidden;
     constexpr int C = clonemodel::numConditions;
     constexpr int F = clonemodel::filmHidden;
+    constexpr int E = clonemodel::envelopeFeatures;
 
     struct NeuralConditions
     {
@@ -168,6 +173,34 @@ namespace vch
         std::vector<float> echoLine = std::vector<float> (clonemodel::echoPath ? (size_t) echoBufferSize() : 0, 0.0f);
         int echoWrite = 0;
         std::array<float, 2> inState {}, loopState {};
+        // level followers: peak (dB) and power, in double precision as in training; their inputs for this sample
+        std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> peak = silentPeaks();
+        std::array<double, (size_t) std::max (clonemodel::envelopeRms, 1)> power {};
+        std::array<float, (size_t) std::max (E, 1)> env {};
+
+        static std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> silentPeaks()
+        {
+            std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> p {};
+            p.fill (clonemodel::envelopeFloorDb);
+            return p;
+        }
+
+        void follow (float x)
+        {
+            using namespace clonemodel;
+            const double p = (double) x * (double) x;
+            const double level = 10.0 * std::log10 (p + 1.0e-12);
+            for (int i = 0; i < envelopePeaks; ++i)
+            {
+                peak[(size_t) i] = std::max (level, peak[(size_t) i] - envelopePeakDecayDb[i]);
+                env[(size_t) i] = (float) ((peak[(size_t) i] + envelopeOffsetDb) / envelopeScaleDb);
+            }
+            for (int i = 0; i < envelopeRms; ++i)
+            {
+                power[(size_t) i] += envelopeRmsSmooth[i] * (p - power[(size_t) i]);
+                env[(size_t) (envelopePeaks + i)] = (float) ((10.0 * std::log10 (power[(size_t) i] + 1.0e-12) + envelopeOffsetDb) / envelopeScaleDb);
+            }
+        }
 
         static float biquad (const std::array<float, 5>& f, std::array<float, 2>& z, float v)
         {
@@ -185,12 +218,17 @@ namespace vch
             echoWrite = 0;
             inState = {};
             loopState = {};
+            peak = silentPeaks();
+            power = {};
+            env = {};
         }
 
         float process (float x, const NeuralConditions& k)
         {
+            if constexpr (E > 0)
+                follow (x);
             if constexpr (! clonemodel::echoPath)
-                return step (h.data(), c.data(), gates.data(), x, 0.0f, k);
+                return step (h.data(), c.data(), gates.data(), x, 0.0f, env.data(), k);
             else
             {
                 constexpr int mask = echoBufferSize() - 1;
@@ -198,7 +236,7 @@ namespace vch
                 float delayed = 0.0f;
                 for (int t = 0; t < 4; ++t)
                     delayed += k.echoTaps[(size_t) t] * line[(echoWrite - (k.echoDelay - 1 + t)) & mask];
-                const float y = step (h.data(), c.data(), gates.data(), x, delayed, k) + k.echoWet * delayed;
+                const float y = step (h.data(), c.data(), gates.data(), x, delayed, env.data(), k) + k.echoWet * delayed;
                 echoLine[(size_t) echoWrite] = biquad (k.echoIn, inState, x) + k.echoFeedback * biquad (k.echoLoop, loopState, delayed);
                 echoWrite = (echoWrite + 1) & mask;
                 return y;
@@ -207,7 +245,8 @@ namespace vch
 
     private:
         // (the three arrays never overlap – __restrict lets the loops vectorise without overlap checks)
-        static VCH_MULTIVERSION float step (float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn, const NeuralConditions& k)
+        static VCH_MULTIVERSION float step (float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn,
+                                            const float* __restrict levels, const NeuralConditions& k)
         {
             using namespace clonemodel;
             if constexpr (echoPath)
@@ -216,6 +255,13 @@ namespace vch
             else
                 for (int j = 0; j < 4 * H; ++j)
                     g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x;
+            for (int e = 0; e < E; ++e)
+            {
+                const float v = levels[e];
+                const float* w = lstmWenv + e * 4 * H;
+                for (int j = 0; j < 4 * H; ++j)
+                    g[j] += w[j] * v;
+            }
             // gates += U·h as a sum of columns: every inner loop runs over contiguous gate rows and vectorises
             // (a dot product per gate would not – the compiler may not reorder its additions)
             for (int i = 0; i < H; ++i)

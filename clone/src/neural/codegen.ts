@@ -32,6 +32,11 @@ export interface NeuralModel {
    */
   /** amount: a linear factor on the whole tail as the last row (models from before have none) */
   tail?: { seconds: number; bands: number[]; decayRange: [number, number]; predelayMax: number; onsetSeconds: number; amount?: boolean };
+  /**
+   * Level followers (dsp/neural/envelope.py): LSTM inputs after the sample and the echo, before the knobs – peak
+   * followers in dB (instant attack, a fixed fall per sample) and power followers (one-pole), scaled (dB + offset) / scale
+   */
+  envelope?: { peakDecayDb: number[]; rmsSmooth: number[]; offsetDb: number; scaleDb: number; floorDb: number; features: number };
   echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number };
 }
 
@@ -133,13 +138,17 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   const C = model.parameters.length;
   const gates = 4 * H;
   const W = model.lstm.W;
-  // inputs: the sample, the echo (with an echo path), the knobs
+  // inputs: the sample, the echo (with an echo path), the level followers, the knobs
   const echoInputs = model.echo ? 1 : 0;
-  if (W.length !== 1 + echoInputs + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + C}×${gates}`);
+  const envelope = model.envelope;
+  const E = envelope ? envelope.peakDecayDb.length + envelope.rmsSmooth.length : 0;
+  if (envelope && E !== envelope.features) throw new Error(`model.json: ${envelope.features} level followers, but ${E} described`);
+  if (W.length !== 1 + echoInputs + E + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + E + C}×${gates}`);
   // U is hidden × 4·hidden (h_k → gate j): kept like that, the engine adds one such row per h component
   const uRows = model.lstm.U.flat();
   // knob weights: Wc[c][j]
-  const wc = W.slice(1 + echoInputs).flat();
+  const wc = W.slice(1 + echoInputs + E).flat();
+  const doubles = (values: number[]) => (values.length ? values : [0]).map((v) => cppNumber(v)).join(", ");
   const filmHidden = model.film.W1.length;
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
   const filmRows = model.film.W2.length;
@@ -175,6 +184,15 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr float echoFeedbackLimit = ${cppNumber(Math.fround(model.echo?.feedbackLimit ?? 0))}f;`,
     `inline constexpr float echoPoleLimit = ${cppNumber(Math.fround(model.echo?.poleLimit ?? 0))}f;`,
     `inline constexpr int echoPeakPoints = ${model.echo?.peakPoints ?? 2};`,
+    `inline constexpr int envelopeFeatures = ${E};`,
+    `inline constexpr int envelopePeaks = ${envelope?.peakDecayDb.length ?? 0};`,
+    `inline constexpr int envelopeRms = ${envelope?.rmsSmooth.length ?? 0};`,
+    `inline constexpr double envelopePeakDecayDb[${Math.max(1, envelope?.peakDecayDb.length ?? 0)}] = { ${doubles(envelope?.peakDecayDb ?? [])} };`,
+    `inline constexpr double envelopeRmsSmooth[${Math.max(1, envelope?.rmsSmooth.length ?? 0)}] = { ${doubles(envelope?.rmsSmooth ?? [])} };`,
+    `inline constexpr double envelopeOffsetDb = ${cppNumber(envelope?.offsetDb ?? 0)};`,
+    `inline constexpr double envelopeScaleDb = ${cppNumber(envelope?.scaleDb ?? 1)};`,
+    `inline constexpr double envelopeFloorDb = ${cppNumber(envelope?.floorDb ?? -120)};`,
+    `inline const float lstmWenv[${Math.max(1, E) * gates}] = { ${E ? floats(W.slice(1 + echoInputs, 1 + echoInputs + E).flat()) : floats(new Array(gates).fill(0))} };`,
     `inline constexpr bool tailPath = ${model.tail ? "true" : "false"};`,
     `inline constexpr int tailRowCount = ${tailRows};`,
     `inline constexpr bool tailAmount = ${model.tail?.amount ? "true" : "false"};`,

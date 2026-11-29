@@ -436,12 +436,23 @@ vst-cloner/
      50 % (two seeds), and training on whole renders (stream mode) does no better (55 %). Its state outlives a reset
      (the same setting 40–48 % apart after another one); the repeatability check caught it, every render had a fresh
      instance
+   - Level history ✔ – the network trains on windows of 0.1 s and an LSTM forgets within tens of milliseconds, so a
+     compressor's release (up to seconds) was out of its reach. It now also hears the input level as six followers
+     with fixed time constants (`dsp/neural/envelope.py`, the same in NeuralEngine.h in double precision): three peak
+     followers in dB with an instant attack falling 20 dB in 0.05 / 0.4 / 3 s, three power followers of 5 / 50 /
+     500 ms; the knobs pick and blend what their attack and release need. They depend on the input alone (one array
+     for all renders, computed once), cost about nothing in training (19 500 instead of 20 000 steps in 6 min) and
+     are on for every plugin. Same capture, 6 min, typical / mean cross-check (without → with): gx_compressor 24.6 /
+     35.6 → 3.0 / 5.3 %, ZamComp 7.5 / 13.0 → 4.0 / 8.4 %, ZamGate 3.2 / 13.7 → 1.5 / 10.2 %; no harm where nothing
+     is dynamic (gxts9 0.41 → 0.33 %, 3BandEQ 0.71 / 2.0 → 0.53 / 1.65 %). The gx_compressor clone built from it
+     (C++): typical 1.11 %, mean 1.91 %, unseen 4.25 % (before: 24 / 28 / 32 % after 20 min). Stored models are
+     trained again (revision 2). ZamGate's worst settings all have mode open/shut = 1 (up to 74 %)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
      settings smear the impulse response over 10–90 ms (deconvolved peaks below 0.03)
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
-     initial state, not a parameter), ZamComp (attack/release of a compressor, 21 %), wow/flutter/hiss of gxtape cannot match
+     initial state, not a parameter), ZamGate in mode open/shut = 1, master_me's leveler with the level history, wow/flutter/hiss of gxtape cannot match
      sample by sample
    - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path;
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels

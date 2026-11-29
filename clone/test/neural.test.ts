@@ -152,6 +152,28 @@ test("universal clone with an echo path: the echo is a second input, its time a 
   assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test"), /FiLM output/);
 });
 
+test("universal clone with level followers: their inputs sit between the sample and the knobs", () => {
+  const H = 2;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [3], names: ["Release"], hidden: H, inputs: 4, outputs: 1,
+    lstm: { W: [row(1), row(5), row(6), row(10)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1], [2]], b1: [0, 0], W2: [[1, 0], [0, 1], [1, 1], [0, 0], [0.5, 0.5], [0, 0]], b2: [1, 1, 0, 0, 1, 0] },
+    envelope: { peakDecayDb: [0.01], rmsSmooth: [0.001], offsetDb: 60, scaleDb: 30, floorDb: -120, features: 2 },
+  };
+  const parameters = [parameter(3, "Release")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /envelopeFeatures = 2;/);
+  assert.match(header, /envelopePeakDecayDb\[1\] = \{ 0\.01 \}/);
+  assert.match(header, /lstmWenv\[16\] = \{ 5\.0, 5\.0, 5\.0, 5\.0, 5\.0, 5\.0, 5\.0, 5\.0, 6\.0/);
+  assert.match(header, /lstmWc\[8\] = \{ 10\.0/);
+  // a model without followers keeps a zero row the engine never reads
+  const plain = generateNeuralHeader({ ...model, envelope: undefined, lstm: { ...model.lstm, W: [row(1), row(10)] } }, parameters, "Test").header;
+  assert.match(plain, /envelopeFeatures = 0;/);
+  assert.throws(() => generateNeuralHeader({ ...model, envelope: { ...model.envelope!, features: 3 } }, parameters, "Test"), /level followers/);
+});
+
 test("universal clone with a tail path: newer models carry a linear amount on the whole tail", () => {
   const H = 2;
   const filmRows = 2 * H + 1 + 1 + 21;
