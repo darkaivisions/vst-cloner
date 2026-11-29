@@ -459,6 +459,7 @@ function captureMessage(event: CaptureProgress, names: Map<number, string>): str
     case "retry": return `Repeating render: ${event.reason}`;
     case "settle": return `The plugin settles after loading (switch-on click) – pre-roll extended to ${event.prerollSeconds.toFixed(1)} s`;
     case "plan": return `${event.parameters} parameters found, ${event.selected} measured – ${event.renders} settings` + (event.left ? `; left at their initial value (change the sound least): ${event.left.join(", ")}` : "") + (event.opposed ? `; left at their initial value (set left and right against each other): ${event.opposed.join(", ")}` : "");
+    case "silent": return `${event.replaced} settings came out silent – measured again with new ones (round ${event.round})` + (event.kept ? `; ${event.kept} silent ones kept, so the clone learns to shut` : "");
     case "write": return `Saving profile: ${event.path}`;
     default: return undefined;
   }

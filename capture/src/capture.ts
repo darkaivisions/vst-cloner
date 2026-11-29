@@ -15,7 +15,7 @@ import {
   type Profile,
 } from "@vst-cloner/profile";
 import { findHost, hostVersion, pluginInfo, runHost, type HostInfo, type HostMessage, type HostRenderMessage, type RenderJob } from "./host.ts";
-import { planCaptures, PlanTooLargeError, resolveFixedValues, type CapturePlan, type ControlEffect, type FixedValue, type MeasuredSteps, type PlanOptions } from "./plan.ts";
+import { planCaptures, PlanTooLargeError, resolveFixedValues, type CapturePlan, type ControlEffect, type FixedValue, type MeasuredSteps, type PlannedRender, type PlanOptions } from "./plan.ts";
 import { generateTestSignal, type SignalPreset } from "./signals.ts";
 
 export const GENERATOR = { name: "vst-cloner", version: "0.1.0" };
@@ -57,6 +57,8 @@ export type CaptureProgress =
   | { stage: "plan"; parameters: number; selected: number; renders: number; /** controls the survey ranked too weak to measure (they stay at their initial value) */ left?: string[]; /** controls that set the channels against each other (also left out) */ opposed?: string[] }
   | { stage: "workdir"; path: string }
   | { stage: "render"; done: number; total: number; id: string; milliseconds: number }
+  /** random settings that came out silent were measured again with new ones (a few silent ones are kept) */
+  | { stage: "silent"; round: number; replaced: number; kept: number }
   | { stage: "write"; path: string };
 
 /** A capture planner for a specific effect class (e.g. EQ). */
@@ -83,6 +85,39 @@ export interface CapturePlanner {
    * signals whose loud, long parts would otherwise reach into the next render through state a reset leaves.
    */
   isolate?(info: HostInfo): boolean;
+  /**
+   * New random settings for renders that came out silent (same id, purpose and label; `round` counts from 1): a
+   * gate shut by half the random settings (master_me) otherwise teaches a network to be quiet everywhere.
+   */
+  replace?(info: HostInfo, options: PlanOptions, renders: PlannedRender[], round: number): PlannedRender[];
+}
+
+/** a render whose output peak stays below this (−60 dBFS) counts as silent */
+export const SILENT_PEAK = 1e-3;
+/** share of the random settings of one purpose (training, cross-check) that may stay silent: the clone learns to shut */
+export const KEEP_SILENT_SHARE = 0.1;
+/** rounds of new settings for silent ones at most (each renders only the replaced settings) */
+export const SILENT_ROUNDS = 4;
+
+/**
+ * Random renders to measure again: the silent ones beyond KEEP_SILENT_SHARE of their purpose, the first silent ones in
+ * plan order kept.
+ */
+export function silentToReplace(renders: PlannedRender[], peaks: Map<string, number>): { replace: PlannedRender[]; kept: number } {
+  const replace: PlannedRender[] = [];
+  let kept = 0;
+  for (const purpose of ["train", "validate"] as const) {
+    const random = renders.filter((r) => r.kind === "random" && r.purpose === purpose);
+    let allowed = Math.ceil(KEEP_SILENT_SHARE * random.length);
+    for (const r of random) {
+      if (!((peaks.get(r.id) ?? 1) < SILENT_PEAK)) continue;
+      if (allowed > 0) {
+        allowed--;
+        kept++;
+      } else replace.push(r);
+    }
+  }
+  return { replace, kept };
 }
 
 export interface CaptureSurvey {
@@ -323,6 +358,32 @@ export async function capture(options: CaptureOptions): Promise<Profile> {
         progress({ stage: "render", done: results.size, total: plan.renders.length, id: message.id, milliseconds: message.milliseconds });
       },
     });
+
+    // settings that came out silent: new random ones where the planner can give them, rendered alone, a few rounds
+    if (options.planner?.replace) {
+      for (let round = 1; round <= SILENT_ROUNDS; round++) {
+        const peaks = new Map([...results].map(([id, m]) => [id, m.peak]));
+        const { replace, kept } = silentToReplace(plan.renders, peaks);
+        if (replace.length === 0) break;
+        const fresh = options.planner.replace(info, planOptions, replace, round);
+        if (fresh.length === 0) break;
+        progress({ stage: "silent", round, replaced: fresh.length, kept });
+        const byId = new Map(fresh.map((r) => [r.id, r]));
+        plan = { ...plan, renders: plan.renders.map((r) => byId.get(r.id) ?? r) };
+        const again: RenderJob = { ...jobBase, renders: fresh.map((r) => ({ id: r.id, params: r.params, output: `captures/${r.id}.wav` })) };
+        await writeFile(join(workDir, `silent-${round}.json`), JSON.stringify(again, null, 2));
+        let done = 0;
+        await render(["render", join(workDir, `silent-${round}.json`)], {
+          hostPath,
+          ...(options.signal ? { signal: options.signal } : {}),
+          onMessage: (message) => {
+            if (message.type !== "render") return;
+            results.set(message.id, message);
+            progress({ stage: "render", done: ++done, total: fresh.length, id: message.id, milliseconds: message.milliseconds });
+          },
+        });
+      }
+    }
 
     const files = new Map<string, Uint8Array>();
     const renders: CaptureRender[] = [];

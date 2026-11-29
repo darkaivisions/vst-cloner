@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Parameter } from "@vst-cloner/profile";
-import { DEFAULT_PLAN } from "@vst-cloner/capture";
-import { MAX_NEURAL_CONTROLS, NEURAL_SURVEY_POINTS, neuralControls, neuralRenderCounts, neuralSurvey, outputPositions, planNeural } from "../src/neural/plan.ts";
+import { DEFAULT_PLAN, KEEP_SILENT_SHARE, silentToReplace } from "@vst-cloner/capture";
+import { MAX_NEURAL_CONTROLS, NEURAL_SURVEY_POINTS, neuralControls, neuralRenderCounts, neuralSurvey, outputPositions, planNeural, replaceNeural } from "../src/neural/plan.ts";
 import { generateNeuralHeader, type NeuralModel } from "../src/neural/codegen.ts";
 import { formatNeuralVerify, neuralReportVerdict, neuralVerdict, spectralVerdict } from "../src/neural/workflow.ts";
 import { median } from "../src/neural/verify.ts";
@@ -27,6 +27,27 @@ test("universal plan: every setting moves all controls, the cross-check uses set
   assert.ok(random.filter((r) => r.purpose === "validate").every((r) => !train.has(key(r))));
   // same seed, same plan
   assert.deepEqual(planNeural(parameters, { ...DEFAULT_PLAN }).renders, plan.renders);
+});
+
+test("universal capture: silent settings beyond a tenth per purpose get new random ones, the rest is unchanged", () => {
+  const parameters = [parameter(0, "Input gain"), parameter(1, "Gate threshold")];
+  const plan = planNeural(parameters, { ...DEFAULT_PLAN }, { train: 20, validate: 10 });
+  // every random render silent but the first training one; the default setting is never replaced
+  const peaks = new Map(plan.renders.map((r, i) => [r.id, r.kind === "default" || i === 1 ? 0.5 : 1e-5]));
+  const { replace, kept } = silentToReplace(plan.renders, peaks);
+  assert.equal(kept, Math.ceil(KEEP_SILENT_SHARE * 20) + Math.ceil(KEEP_SILENT_SHARE * 10));
+  assert.equal(replace.length, 19 + 10 - kept);
+  assert.ok(replace.every((r) => r.kind === "random"));
+  // the first silent ones in plan order stay
+  assert.ok(!replace.some((r) => r.id === plan.renders[2]!.id));
+  const fresh = replaceNeural(parameters, { ...DEFAULT_PLAN }, replace, 1);
+  assert.deepEqual(fresh.map((r) => [r.id, r.purpose, r.label]), replace.map((r) => [r.id, r.purpose, r.label]));
+  assert.ok(fresh.every((r, i) => r.params.map((p) => p.index).join() === "0,1" && r.params.some((p, k) => p.value !== replace[i]!.params[k]!.value)));
+  // another round gives other settings; the same round the same ones
+  assert.notDeepEqual(replaceNeural(parameters, { ...DEFAULT_PLAN }, replace, 2), fresh);
+  assert.deepEqual(replaceNeural(parameters, { ...DEFAULT_PLAN }, replace, 1), fresh);
+  // nothing silent, nothing to do
+  assert.equal(silentToReplace(plan.renders, new Map()).replace.length, 0);
 });
 
 test("universal plan: the number of controls is capped, more controls get more settings", () => {

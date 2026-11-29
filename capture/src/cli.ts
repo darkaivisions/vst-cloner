@@ -143,6 +143,9 @@ function printProgress(event: CaptureProgress): void {
       if (event.left) console.error(`Left at their initial value (change the sound least on their own): ${event.left.join(", ")}`);
       if (event.opposed) console.error(`Left at their initial value (set left and right against each other, which the clone cannot follow): ${event.opposed.join(", ")}`);
       break;
+    case "silent":
+      console.error(`Silent settings measured again with new ones (round ${event.round}): ${event.replaced}` + (event.kept ? `, ${event.kept} kept silent` : ""));
+      break;
     case "workdir":
       break;
     case "render":

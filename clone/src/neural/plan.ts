@@ -219,9 +219,26 @@ export function planNeural(parameters: Parameter[], options: PlanOptions, counts
   return { selected, renders: renders.map((r, i) => ({ id: `r${String(i).padStart(width, "0")}`, ...r })) };
 }
 
+/**
+ * New random settings for renders that came out silent, from a seed of their own per round and purpose: the same
+ * controls as the plan, so the replaced render keeps its id, purpose and label.
+ */
+export function replaceNeural(parameters: Parameter[], options: PlanOptions, renders: PlannedRender[], round: number): PlannedRender[] {
+  const selected = neuralControls(parameters, options);
+  if (selected.length === 0) return [];
+  const fixed = options.fixed ?? [];
+  const positions = neuralPositions(selected, options.steps);
+  const random = { train: generator(options.seed + 104729 * round), validate: generator(options.seed + 7919 + 104729 * round) };
+  return renders.map((r) => {
+    const next = random[r.purpose ?? "train"];
+    return { ...r, params: [...fixed, ...selected.map((p) => ({ index: p.index, value: randomValue(p, next, positions.get(p.index)) }))] };
+  });
+}
+
 export const neuralPlanner: CapturePlanner = {
   name: "neural",
   signalPreset: "neural",
   plan: (info: HostInfo, options: PlanOptions) => planNeural(info.parameters, { ...DEFAULT_PLAN, ...options }),
   survey: (info: HostInfo, options: PlanOptions) => neuralSurvey(info.parameters, { ...DEFAULT_PLAN, ...options }),
+  replace: (info: HostInfo, options: PlanOptions, renders: PlannedRender[], round: number) => replaceNeural(info.parameters, { ...DEFAULT_PLAN, ...options }, renders, round),
 };

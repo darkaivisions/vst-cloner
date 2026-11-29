@@ -452,14 +452,20 @@ vst-cloner/
      threshold shuts the gate. The network then turns quiet everywhere: on the audible cross-check renders it is
      5–49 dB too quiet, nearly constant over the render (97 % typical). Trained without the silent renders: 40 %
      typical on the audible ones (and still quiet, −66 dBFS typical, where the original is silent). A damped loss per
-     render (log(1 + ESR): 93 %; ESR/(1 + ESR): 94 %) does not help – reverted. Next: the capture replaces most
-     settings that come out silent with new random ones (a few kept so the clone learns to shut)
+     render (log(1 + ESR): 93 %; ESR/(1 + ESR): 94 %) does not help – reverted
+   - Silent settings measured again ✔ – a random setting whose output peak stays below −60 dBFS gets a new one from
+     the planner (`replace`, a seed of its own per round and purpose; id, purpose and label stay) and only those are
+     rendered again, up to 4 rounds; the first tenth of each purpose's random settings may stay silent, so the clone
+     still learns to shut. Only the universal plan uses it (the class plans move one control at a time, a silent
+     setting is a measurement there). master_me: 270 → 129 → 67 → 24 replaced, 84 kept; capture 18 → 22 min, profile
+     500 → 747 MiB (silence packs small). 6 min, with level history: cross-check typical / mean 76 / 55 → 27 / 32 %,
+     audible renders 97 / 92 → 31 / 36 %; where the original is silent the clone stays at −79 dBFS (typical)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
      settings smear the impulse response over 10–90 ms (deconvolved peaks below 0.03)
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
-     initial state, not a parameter), ZamGate in mode open/shut = 1, master_me's silent settings (gate shut), wow/flutter/hiss of gxtape cannot match
+     initial state, not a parameter), ZamGate in mode open/shut = 1, wow/flutter/hiss of gxtape cannot match
      sample by sample
    - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path;
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
