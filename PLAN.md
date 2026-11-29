@@ -447,12 +447,19 @@ vst-cloner/
      is dynamic (gxts9 0.41 → 0.33 %, 3BandEQ 0.71 / 2.0 → 0.53 / 1.65 %). The gx_compressor clone built from it
      (C++): typical 1.11 %, mean 1.91 %, unseen 4.25 % (before: 24 / 28 / 32 % after 20 min). Stored models are
      trained again (revision 2). ZamGate's worst settings all have mode open/shut = 1 (up to 74 %)
+   - master_me with the level history: no better (typical 72.7 → 75.8 %, mean 56.0 → 54.9 %). The cause is not its
+     leveler: 325 of 833 renders are exactly silent and 80 more below −60 dBFS – a low input gain with a high gate
+     threshold shuts the gate. The network then turns quiet everywhere: on the audible cross-check renders it is
+     5–49 dB too quiet, nearly constant over the render (97 % typical). Trained without the silent renders: 40 %
+     typical on the audible ones (and still quiet, −66 dBFS typical, where the original is silent). A damped loss per
+     render (log(1 + ESR): 93 %; ESR/(1 + ESR): 94 %) does not help – reverted. Next: the capture replaces most
+     settings that come out silent with new random ones (a few kept so the clone learns to shut)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
      settings smear the impulse response over 10–90 ms (deconvolved peaks below 0.03)
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
-     initial state, not a parameter), ZamGate in mode open/shut = 1, master_me's leveler with the level history, wow/flutter/hiss of gxtape cannot match
+     initial state, not a parameter), ZamGate in mode open/shut = 1, master_me's silent settings (gate shut), wow/flutter/hiss of gxtape cannot match
      sample by sample
    - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path;
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
