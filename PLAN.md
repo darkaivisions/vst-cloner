@@ -468,6 +468,14 @@ vst-cloner/
      been above a threshold that a knob sets; rise-limited followers (5 ms power, up 20 dB in 0.05 / 0.4 / 3 s, fall at
      once) did not help (46 → 51 above 20 %) – reverted. Would need a gate path whose threshold, attack and release
      film() sets (a sequential detector per render: slow in training)
+   - Broad batch after level history + silent settings measured again (same 16 plugins, fresh captures, 6 min each,
+     C++ clone vs. original, typical / mean; batch after the echo + tail path before): gx_compressor 22 / 32 → 1.78 /
+     2.44 %, ZamGate 10 / 43 → 3.7 / 16 %, gxtilttone 6.1 / 6.4 → 2.5 / 4.1 %, gx_bossds1 3.8 / 3.9 → 2.2 / 2.4 %,
+     ZynDistortion 2.3 / 23 → 1.15 / 19 %, ZaMaximX2 1.1 / 2.4 → 0.86 / 0.81 %, ZamDelay 18 / 31 → 13 / 25 % (spectrum
+     4.96 → 4.48 dB), SwankyAmp 58 / 59 → 53 / 54 %, MVerb 2.82 / 2.99 → 2.68 / 2.82 dB; unchanged within the spread:
+     cheapdist 1.6 / 1.9 %, gx_phaser 0.49 / 14.7 %, gx_tremolo 0.09 / 1.1 %, gx_chorus 18 / 19 %, ZamGEQ31 30 / 31 %,
+     gxts9 0.18 → 0.26 %, ZamAutoSat 0.01 %. Nothing got worse beyond run-to-run noise. The batch's ZamDelay took 12 h
+     because the machine suspended overnight (verification itself 0.5 s per setting)
    - Chorus: not a bug – the network finds the dry signal plus an average and stays there (validation 0.1855 over the
      whole run); an LSTM cannot carry a delay of 5–25 ms moved by an LFO. Spectrally it is close to the modulation
      engine already (2.23 vs 1.84 dB). A modulated echo path would need the LFO's phase per render; GxChorus's deep
