@@ -14,7 +14,7 @@ import { esrToDb, verifyNeuralClone, type NeuralVerifyReport } from "./verify.ts
 export const NEURAL_MODEL_FILE = "model/neural.json";
 export const NEURAL_REPORT_FILE = "report.json";
 /** Raised whenever the network or its training changes; older stored models are trained again. */
-export const NEURAL_REVISION = 4;
+export const NEURAL_REVISION = 6;
 
 /** Whether a profile was captured with the neural plan (or already holds a network). */
 export function isNeuralProfile(profile: Profile): boolean {

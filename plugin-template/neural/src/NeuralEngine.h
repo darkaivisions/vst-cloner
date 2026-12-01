@@ -193,7 +193,7 @@ namespace vch
             out.modCentre = std::clamp (std::max (modCentre (knobs), out.modDepth + shortest), shortest, (float) modMaxDelay - out.modDepth);
             out.modDepth = std::min (out.modDepth, out.modCentre - shortest);
             // (modulation.py's MAX_FEEDBACK)
-            out.modFeedback = std::clamp (modFeedback (knobs), -0.97f, 0.97f);
+            out.modFeedback = std::clamp (modFeedback (knobs), -0.99f, 0.99f);
             out.modOmega = 2.0 * 3.14159265358979323846 * (double) modRate (knobs) / trainedSampleRate;
         }
     }

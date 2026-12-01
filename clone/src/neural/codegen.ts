@@ -61,10 +61,14 @@ export interface NeuralModel {
   };
 }
 
-/** A curve over the knobs (modulation.py's features): weights for the constant, per control, then the logarithms. */
+/**
+ * A curve over the knobs (modulation.py's features): weights for the constant, per control, then the logarithms, then
+ * one per product of two controls (indices into the knobs).
+ */
 export interface ModulationCurve {
   scale: "linear" | "log";
   weights: number[];
+  products?: [number, number][];
 }
 
 /** floor of a control's logarithm in the modulation curves (LOG_FLOOR in modulation.py) */
@@ -120,7 +124,10 @@ function echoLines(model: NeuralModel): string[] {
 /** C++ function evaluating one of the modulation path's curves for the knobs, as modulation.py's evaluate(features()). */
 function modulationCurveLines(name: string, curve: ModulationCurve, kinds: (number[] | null)[], knots: number): string[] {
   const w = curve.weights;
-  const expected = 1 + kinds.reduce((n, kind) => n + (kind === null ? knots : kind.length - 1), 0);
+  const products = curve.products ?? [];
+  for (const [a, b] of products)
+    if (![a, b].every((i) => Number.isInteger(i) && i >= 0 && i < kinds.length)) throw new Error(`model.json: the modulation curve ${name} has a product of controls ${a} and ${b}, there are ${kinds.length}`);
+  const expected = 1 + kinds.reduce((n, kind) => n + (kind === null ? knots : kind.length - 1), 0) + products.length;
   if (w.length !== expected) throw new Error(`model.json: the modulation curve ${name} has ${w.length} weights, expected ${expected}`);
   const lines = [`inline float ${name} (const float* knobs)`, "{", `    float sum = ${cppNumber(Math.fround(w[0]!))}f;`];
   let column = 1;
@@ -159,6 +166,10 @@ function modulationCurveLines(name: string, curve: ModulationCurve, kinds: (numb
     const v = w[column++]!;
     if (v !== 0) lines.push(`    sum += ${cppNumber(Math.fround(v))}f * std::log (std::max (knobs[${c}], ${cppNumber(MOD_LOG_FLOOR)}f));`);
   });
+  for (const [a, b] of products) {
+    const v = w[column++]!;
+    if (v !== 0) lines.push(`    sum += ${cppNumber(Math.fround(v))}f * knobs[${a}] * knobs[${b}];`);
+  }
   lines.push(`    return ${curve.scale === "log" ? "std::exp (std::clamp (sum, -50.0f, 50.0f))" : "sum"};`, "}");
   return lines;
 }

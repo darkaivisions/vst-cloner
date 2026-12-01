@@ -45,6 +45,9 @@ MAX_RESIDUAL = 3.0
 MAX_DELAY_SECONDS = 1.0
 # LFO rates searched (Hz): the clicks (one every 20 ms) sample the LFO at 50 Hz
 MIN_RATE, MAX_RATE = 0.03, 20.0
+# an LFO under this rate (Hz) may show the clicks less than a period: measured with its centre and depth from the
+# curves (measure_slow) when its trace moves by at least this share of the depth
+SLOW_RATE, SLOW_SPAN = 1.5, 0.15
 # the log feature of a control below this value is this value's
 LOG_FLOOR = 1e-3
 # weight of the curves' roughness against the fit (per row)
@@ -67,8 +70,11 @@ FEEDBACK_SPAN = 3
 FEEDBACK_PERCENTILE = 65
 MIN_FEEDBACK_CLICKS = 8
 TOL_FEEDBACK = 0.05
-MAX_FEEDBACK = 0.97
+MAX_FEEDBACK = 0.99
 MIN_FEEDBACK = 0.05
+# the product of two controls is tried when the sums explain less than this share of the measured renders, and taken
+# when it explains this share more
+PRODUCT_TRY, PRODUCT_GAIN = 0.6, 0.1
 # terms of the feedback's sum m(t) = Σ g^(k−1) x(t − D_k(t)) until |g|^k falls below this
 FEEDBACK_FLOOR = 0.003
 
@@ -147,8 +153,8 @@ def fit_triangle(t, d, rate, hz, phase):
     return h, float(co[0]), abs(float(co[1])), p + (math.pi if co[1] < 0 else 0.0), math.sqrt(e)
 
 
-def measure(y, clicks_at, rate):
-    """the LFO of one channel's answer to the clicks: {hz, centre, depth, phase, residual, shape} (samples), or None"""
+def trace(y, clicks_at, rate):
+    """the delay the clicks' repeats trace in one channel: (times, delays) in samples, or None"""
     start, length, amplitude, period_seconds = clicks_at
     period = int(round(period_seconds * rate))
     at, offset, level, clicks = taps(y, start, length, period, amplitude)
@@ -164,7 +170,23 @@ def measure(y, clicks_at, rate):
     for n in range(1, strong.size):
         o = offset[strong[n]]
         d[n] = o + period * round((d[n - 1] - o) / period)
-    t = at[strong]
+    return at[strong], d
+
+
+def residual_limit(depth):
+    """how far (RMS, samples) the fitted LFO may miss the traced delay"""
+    return min(max(1.0, MAX_RESIDUAL_SHARE * depth), MAX_RESIDUAL)
+
+
+def measure(y, clicks_at, rate, shape=None):
+    """
+    the LFO of one channel's answer to the clicks: {hz, centre, depth, phase, residual, shape} (samples), or None.
+    shape forces the LFO's shape (a shallow triangle is as close to a sine as to a triangle: the plugin's shape)
+    """
+    traced = trace(y, clicks_at, rate)
+    if traced is None:
+        return None
+    t, d = traced
     hz, centre, depth, phase, residual = fit_sine(t, d, rate)
     # once more without the repeats the sine does not explain (a click lost in a neighbour's ringing)
     omega = 2 * math.pi * hz / rate
@@ -172,19 +194,57 @@ def measure(y, clicks_at, rate):
     keep = error < max(4 * float(np.median(error)), 1.0)
     if keep.sum() >= MIN_TAPS and not keep.all():
         hz, centre, depth, phase, residual = fit_sine(t[keep], d[keep], rate)
-    shape = "sine"
-    limit = lambda depth: min(max(1.0, MAX_RESIDUAL_SHARE * depth), MAX_RESIDUAL)
-    if residual > limit(depth) and depth >= MIN_DEPTH:
+    found = "sine"
+    if shape == "triangle" or (shape is None and residual > residual_limit(depth) and depth >= MIN_DEPTH):
         # a triangle LFO (a flanger's sweep at a constant speed) leaves a sine a few percent of its depth off
         tri = fit_triangle(t[keep], d[keep], rate, hz, phase) if keep.sum() >= MIN_TAPS else fit_triangle(t, d, rate, hz, phase)
-        if tri[4] < residual:
-            (hz, centre, depth, phase, residual), shape = tri, "triangle"
+        if tri[4] < residual or shape == "triangle":
+            (hz, centre, depth, phase, residual), found = tri, "triangle"
     # (a train the unwrapping lost runs off to delays of seconds at the slowest rate searched)
-    if depth < MIN_DEPTH or residual > limit(depth) or centre - depth < 0:
+    if depth < MIN_DEPTH or residual > residual_limit(depth) or centre - depth < 0:
         return None
     if hz < 1.01 * MIN_RATE or centre + depth > MAX_DELAY_SECONDS * rate:
         return None
-    return {"hz": hz, "centre": centre, "depth": depth, "phase": phase, "residual": residual, "shape": shape}
+    return {"hz": hz, "centre": centre, "depth": depth, "phase": phase, "residual": residual, "shape": found}
+
+
+def measure_slow(y, clicks_at, rate, centre, depth, shape):
+    """
+    an LFO too slow for the clicks to hold a period (under ~1 Hz: 1.5 s of clicks), its centre and depth known from
+    the curves: rate and phase from the stretch of its sweep they trace (a triangle's slope is 4 · depth · rate), as
+    measure()'s result, or None. The trace must move by SLOW_SPAN of the depth, or the stretch says nothing.
+    """
+    traced = trace(y, clicks_at, rate)
+    if traced is None or depth < MIN_DEPTH:
+        return None
+    t, d = traced
+    best = None
+    phases = np.linspace(-math.pi, math.pi, 181)[:-1]
+    for _ in range(2):
+        # outliers (a click lost in a neighbour's ringing) out after the first round
+        if best is not None:
+            omega = 2 * math.pi * best[1] / rate
+            error = np.abs(centre + depth * wave(omega * t + best[2], shape) - d)
+            keep = error < max(4 * float(np.median(error)), 1.0)
+            if keep.sum() < MIN_TAPS:
+                return None
+            t, d = t[keep], d[keep]
+        if np.ptp(d) < SLOW_SPAN * depth:
+            return None
+        rates = np.exp(np.linspace(math.log(MIN_RATE), math.log(SLOW_RATE), 400))
+        for hz_grid, phase_grid in ((rates, phases), (None, None)):
+            if hz_grid is None:
+                # around the best: a finer grid
+                hz_grid = np.linspace(best[1] * 0.97, best[1] * 1.03, 121)
+                phase_grid = best[2] + np.linspace(-0.1, 0.1, 81)
+            theta = (2 * math.pi * hz_grid[:, None, None] / rate) * t[None, None, :] + phase_grid[None, :, None]
+            e = ((centre + depth * wave(theta, shape) - d[None, None, :]) ** 2).mean(axis=2)
+            k = np.unravel_index(int(np.argmin(e)), e.shape)
+            best = (float(e[k]), float(hz_grid[k[0]]), float(phase_grid[k[1]]))
+    residual = math.sqrt(best[0])
+    if residual > residual_limit(depth) or best[1] < 1.01 * MIN_RATE:
+        return None
+    return {"hz": best[1], "centre": centre, "depth": depth, "phase": float(wrap(best[2])), "residual": residual, "shape": shape}
 
 
 def arrival(c, m, omega):
@@ -220,17 +280,23 @@ def feedback(y, clicks_at, rate, m):
         a = total(first)
         if abs(a) > 1e-3:
             ratios.append(total(second) / a)
-    return float(np.percentile(ratios, FEEDBACK_PERCENTILE)) if len(ratios) >= MIN_FEEDBACK_CLICKS else None
+    if len(ratios) < MIN_FEEDBACK_CLICKS:
+        return None
+    # smearing makes the ratio smaller in size: the upper percentile away from zero (a negative gain: the lower)
+    sign = 1.0 if np.median(ratios) >= 0 else -1.0
+    return sign * float(np.percentile(sign * np.array(ratios), FEEDBACK_PERCENTILE))
 
 
-def features(cond, kinds):
+def features(cond, kinds, products=()):
     """
     echo.py's features (a constant, hat functions per continuous control, one-hot positions) and the logarithm of
     every continuous control (floored at LOG_FLOOR): a depth that is the product of two controls is a sum of two
     logarithms, which hats on 24 knots cannot follow towards 0
     """
     logs = [np.log(np.maximum(cond[:, i], LOG_FLOOR))[:, None] for i, kind in enumerate(kinds) if kind is None]
-    return np.concatenate([echopath.features(cond, kinds)] + logs, axis=1)
+    # products of two controls after all others (gx_flanger's feedback is FEEDBACK's times MIX's)
+    pairs = [(cond[:, a] * cond[:, b])[:, None] for a, b in products]
+    return np.concatenate([echopath.features(cond, kinds)] + logs + pairs, axis=1)
 
 
 def evaluate(F, scale, weights):
@@ -289,17 +355,20 @@ def robust(F, target, values, scale, ok, tolerance, penalty):
     return weights, ok & (np.abs(echopath.evaluate(F, scale, weights) - values) < tolerance)
 
 
-def fit_curve(cond, values, kinds, ok, tolerance, scales=("linear", "log")):
+def fit_curve(cond, values, kinds, ok, tolerance, scales=("linear", "log"), products=()):
     """
     robust additive model (echo.py's features) on the linear or log scale, smooth along every control: (scale,
     weights, explained) or None. Only the controls that explain more settings take part – the measured settings are
     sparse (half of a chorus's random settings sweep too fast for the clicks), and a curve for a control that does not
     act (the chorus's level for its rate) fits the noise and spoils the others.
     """
-    F = features(cond, kinds)
+    F = features(cond, kinds, products)
     D = roughness(kinds)
+    D = np.concatenate([D, np.zeros((D.shape[0], F.shape[1] - D.shape[1]))], axis=1)
     penalty = SMOOTHING * D.T @ D + 1e-6 * np.eye(F.shape[1])
     spans = control_columns(kinds)
+    # the products take part from the start (tried only where the sums alone fall short)
+    always = list(range(F.shape[1] - len(products), F.shape[1]))
     best = None
     for scale in scales:
         target = np.log(np.maximum(values, 1e-6)) if scale == "log" else values
@@ -309,7 +378,7 @@ def fit_curve(cond, values, kinds, ok, tolerance, scales=("linear", "log")):
         def best_of(groups):
             step = None
             for group in groups:
-                columns = [0] + [k for d in chosen + list(group) for k in spans[d]]
+                columns = [0] + [k for d in chosen + list(group) for k in spans[d]] + always
                 found = robust(F[:, columns], target, values, scale, ok, tolerance, penalty[np.ix_(columns, columns)])
                 if found is not None and (step is None or found[1].sum() > step[2][1].sum()):
                     step = (list(group), columns, found)
@@ -337,7 +406,7 @@ def fit_curve(cond, values, kinds, ok, tolerance, scales=("linear", "log")):
     return best
 
 
-def feedback_curve(rows, renders, clicks_at, rate, kinds, emit):
+def feedback_curve(rows, renders, clicks_at, rate, kinds, emit, names=None):
     """the feedback's gain over the knobs from the renders whose clicks show it: ("linear", weights) or None"""
     measured = [(i, feedback(renders[i]["y"][:, ch], clicks_at, rate, m)) for i, ch, m in rows]
     measured = [(i, g) for i, g in measured if g is not None]
@@ -345,7 +414,17 @@ def feedback_curve(rows, renders, clicks_at, rate, kinds, emit):
         return None
     cond = np.stack([renders[i]["cond"] for i, _ in measured])
     gains = np.array([g for _, g in measured])
-    found = fit_curve(cond, gains, kinds, np.ones(len(gains), dtype=bool), np.full(len(gains), TOL_FEEDBACK), scales=("linear",))
+    ok, tolerance = np.ones(len(gains), dtype=bool), np.full(len(gains), TOL_FEEDBACK)
+    found = fit_curve(cond, gains, kinds, ok, tolerance, scales=("linear",))
+    products = ()
+    if found is None or found[2].mean() < PRODUCT_TRY:
+        # a gain that is the product of two controls (one of them bipolar: no sum of logarithms either)
+        continuous = [i for i, kind in enumerate(kinds) if kind is None]
+        for pair in ((a, b) for n, a in enumerate(continuous) for b in continuous[n + 1:]):
+            tried = fit_curve(cond, gains, kinds, ok, tolerance, scales=("linear",), products=(pair,))
+            base = found[2].sum() if found is not None else 0
+            if tried is not None and tried[2].sum() >= base + PRODUCT_GAIN * len(gains):
+                found, products = tried, (pair,)
     if found is None:
         # no control moves it: one gain for all settings, if most agree on it
         middle = float(np.median(gains))
@@ -354,12 +433,13 @@ def feedback_curve(rows, renders, clicks_at, rate, kinds, emit):
         weights = np.zeros(features(cond[:1], kinds).shape[1])
         weights[0] = middle
         found = ("linear", weights, np.abs(gains - middle) < TOL_FEEDBACK)
-    predicted = evaluate(features(cond, kinds), "linear", found[1])
+    predicted = evaluate(features(cond, kinds, products), "linear", found[1])
     if np.abs(predicted).max() < MIN_FEEDBACK:
         return None
     emit("info", message=(f"modulation path: feedback of {gains.min():.2f} … {gains.max():.2f} follows the controls in "
-                          f"{int(found[2].sum())} of {len(gains)} measured renders"))
-    return found
+                          f"{int(found[2].sum())} of {len(gains)} measured renders"
+                          + "".join(f" (with the product of {names[a] if names else a} and {names[b] if names else b})" for a, b in products)))
+    return found[0], found[1], found[2], products
 
 
 def wrap(a):
@@ -430,26 +510,55 @@ def analyse(data, parameters, segments, emit):
         if measured:
             emit("info", message=f"no modulation path: a delay moved by an LFO in only {len(measured)} of {len(train)} training renders")
         return None
-    # one shape for the plugin: the one most renders show (the others are left out)
+    # one shape for the plugin: the one most renders show; the others measured again with it (a shallow triangle –
+    # drowaudio's lowest Intensity – fits a sine as well; left out, the curves lost the low end), else left out
     shapes = [m["shape"] for _, _, m in rows]
     shape = max(set(shapes), key=shapes.count)
-    rows = [row for row in rows if row[2]["shape"] == shape]
+    rows = [(i, ch, m if m["shape"] == shape else measure(renders[i]["y"][:, ch], clicks_at, rate, shape)) for i, ch, m in rows]
+    rows = [row for row in rows if row[2] is not None]
     kinds = echopath.control_kinds(data["selected"], parameters, data["positions"])
-    cond = np.stack([renders[i]["cond"] for i, _, _ in rows])
-    ok = np.ones(len(rows), dtype=bool)
-    centre = np.array([m["centre"] for _, _, m in rows])
-    depth = np.array([m["depth"] for _, _, m in rows])
-    hz = np.array([m["hz"] for _, _, m in rows])
+    tolerances = {"centre": lambda v: np.maximum(TOL_SAMPLES, TOL_CENTRE * v), "depth": lambda v: np.maximum(TOL_SAMPLES, TOL_DEPTH * v),
+                  "rate": lambda v: np.maximum(TOL_RATE_HZ, TOL_RATE * v)}
     curves = {}
-    for name, values, tolerance in (("centre", centre, np.maximum(TOL_SAMPLES, TOL_CENTRE * centre)),
-                                    ("depth", depth, np.maximum(TOL_SAMPLES, TOL_DEPTH * depth)),
-                                    ("rate", hz, np.maximum(TOL_RATE_HZ, TOL_RATE * hz))):
-        found = fit_curve(cond, values, kinds, ok, tolerance)
+    for name in ("centre", "depth", "rate"):
+        values = np.array([m["hz" if name == "rate" else name] for _, _, m in rows])
+        found = fit_curve(np.stack([renders[i]["cond"] for i, _, _ in rows]), values, kinds, np.ones(len(rows), dtype=bool), tolerances[name](values))
         if found is None:
             emit("info", message=f"no modulation path: the LFO's {name} does not follow the controls")
             return None
         curves[name] = found
-    explained = curves["centre"][2] & curves["depth"][2] & curves["rate"][2]
+    # renders whose LFO is too slow for the clicks to hold a period: rate and phase with the curves' centre and depth,
+    # then the rate's curve once more with them (else it guesses the low end: drowaudio's slowest settings 7 dB off)
+    F = lambda c, name: evaluate(features(c, kinds), curves[name][0], curves[name][1])
+    have = {(i, ch) for i, ch, _ in rows}
+    slow = []
+    for i in (i for i, r in enumerate(renders) if r["purpose"] != "validate"):
+        c1 = renders[i]["cond"][None]
+        if float(F(c1, "rate")[0]) > SLOW_RATE:
+            continue
+        for ch in range(channels):
+            if (i, ch) not in have:
+                m = measure_slow(renders[i]["y"][:, ch], clicks_at, rate, float(F(c1, "centre")[0]), float(F(c1, "depth")[0]), shape)
+                if m is not None:
+                    slow.append((i, ch, m))
+    if slow:
+        rows = rows + slow
+        hz = np.array([m["hz"] for _, _, m in rows])
+        found = fit_curve(np.stack([renders[i]["cond"] for i, _, _ in rows]), hz, kinds, np.ones(len(rows), dtype=bool), tolerances["rate"](hz))
+        if found is not None:
+            curves["rate"] = found
+        else:
+            rows = rows[:len(rows) - len(slow)]
+            slow = []
+        if slow:
+            emit("info", message=f"modulation path: {len({i for i, _, _ in slow})} renders with an LFO too slow for a whole period in the clicks measured with the curves' centre and depth")
+    cond = np.stack([renders[i]["cond"] for i, _, _ in rows])
+    centre = np.array([m["centre"] for _, _, m in rows])
+    depth = np.array([m["depth"] for _, _, m in rows])
+    hz = np.array([m["hz"] for _, _, m in rows])
+    explained = curves["rate"][2].copy()
+    for name, values in (("centre", centre), ("depth", depth)):
+        explained &= np.abs(F(cond, name) - values) < tolerances[name](values)
     # the lead from the renders whose LFO the models explain (measured rates: the phases were measured with them)
     omega = 2 * math.pi * hz / rate
     chans = np.array([ch for _, ch, _ in rows])
@@ -457,7 +566,6 @@ def analyse(data, parameters, segments, emit):
     weights = np.where(explained, 1.0, 0.0)
     lead, psi = fit_lead(omega[explained], phases[explained], chans[explained], weights[explained], rate) if explained.any() else (0.0, [0.0] * channels)
     psi = (psi + [0.0] * channels)[:channels]
-    F = lambda c, name: evaluate(features(c, kinds), curves[name][0], curves[name][1])
     predicted_omega = 2 * math.pi * F(cond, "rate") / rate
     phase_error = np.abs([wrap(p - (psi[ch] + w * lead)) for p, ch, w in zip(phases, chans, predicted_omega)])
     explained &= phase_error < TOL_PHASE
@@ -465,10 +573,10 @@ def analyse(data, parameters, segments, emit):
     if count < max(MIN_RENDERS, MIN_SHARE * len(train)):
         emit("info", message=f"no modulation path: the LFO follows the controls in only {count} of {len(train)} training renders")
         return None
-    fed = feedback_curve(rows, renders, clicks_at, rate, kinds, emit)
+    fed = feedback_curve(rows, renders, clicks_at, rate, kinds, emit, data.get("names"))
     every = np.stack([r["cond"] for r in renders])
     c_all, d_all, w_all = F(every, "centre"), F(every, "depth"), 2 * math.pi * F(every, "rate") / rate
-    g_all = np.clip(evaluate(features(every, kinds), "linear", fed[1]), -MAX_FEEDBACK, MAX_FEEDBACK) if fed else np.zeros(len(renders))
+    g_all = np.clip(evaluate(features(every, kinds, fed[3]), "linear", fed[1]), -MAX_FEEDBACK, MAX_FEEDBACK) if fed else np.zeros(len(renders))
     shortest = 2.0 if fed else 1.0
     longest = 0.0
     for r, c, d, w, g in zip(renders, c_all, d_all, w_all, g_all):
@@ -487,7 +595,7 @@ def analyse(data, parameters, segments, emit):
         "depth": {"scale": curves["depth"][0], "weights": [float(v) for v in curves["depth"][1]]},
         "rate": {"scale": curves["rate"][0], "weights": [float(v) for v in curves["rate"][1]]},
         # the delay's output fed back into its input (None: none): its gain over the knobs, linear
-        "feedback": {"scale": "linear", "weights": [float(v) for v in fed[1]]} if fed else None,
+        "feedback": {"scale": "linear", "weights": [float(v) for v in fed[1]], "products": [[int(a), int(b)] for a, b in fed[3]]} if fed else None,
         # phase of each channel's LFO when the input begins is phases[ch] + ω · lead (ω in radians per sample); the
         # clone starts it at phases[ch] + ω · afterReset (the capture's pre-roll ran in between)
         "phases": [float(p) for p in psi],

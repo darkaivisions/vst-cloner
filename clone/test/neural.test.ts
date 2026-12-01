@@ -253,6 +253,11 @@ test("universal clone with a modulation path: LFO curves over the knobs, a wet r
   assert.match(fed, /modFeedbackPath = true;/);
   assert.match(fed, /inline float modFeedback \(const float\* knobs\)\n\{\n    float sum = 0\.25f;/);
   assert.match(generateNeuralHeader({ ...model, modulation: { ...model.modulation!, feedback: null } }, parameters, "Test").header, /modFeedbackPath = false;/);
+  // a product of two controls: one more weight after the logarithms
+  const product = generateNeuralHeader({ ...model, modulation: { ...model.modulation!, feedback: { scale: "linear", weights: [...curve(0.25), -1.5], products: [[0, 1]] } } }, parameters, "Test").header;
+  assert.match(product, /inline float modFeedback[^}]*sum \+= -1\.5f \* knobs\[0\] \* knobs\[1\];/);
+  assert.throws(() => generateNeuralHeader({ ...model, modulation: { ...model.modulation!, feedback: { scale: "linear", weights: curve(0.25), products: [[0, 1]] } } }, parameters, "Test"), /modFeedback has \d+ weights/);
+  assert.throws(() => generateNeuralHeader({ ...model, modulation: { ...model.modulation!, feedback: { scale: "linear", weights: [...curve(0.25), 1], products: [[0, 5]] } } }, parameters, "Test"), /product of controls 0 and 5/);
   assert.match(generateNeuralHeader({ ...model, modulation: { ...model.modulation!, shape: "triangle" } }, parameters, "Test").header, /modTriangle = true;/);
   assert.match(header, /modMaxDelay = 1000;/);
   assert.match(header, /modPhases\[2\] = \{ 0\.0, 1\.5708 \}/);

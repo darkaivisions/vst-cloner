@@ -503,8 +503,14 @@ vst-cloner/
      clicks) follows Feedback to ±0.02; training sums Σ g^(k−1) x(t − D_k), the clone runs the recursion (0.04–0.4 dB
      apart: every pass interpolates once more). drowaudio-flanger 0.85 / 1.57 (1.90) → 0.29 / 0.67 (0.99) dB, worst
      8.9 → 7.0 dB; gx_flanger (feedback −0.77 … 0.89) 0.58 / 0.84 (1.05) → 0.51 / 0.70 (0.97) dB; GxChorus unchanged
-     (no feedback found). Left: LFOs slower than ~0.3 Hz (the 1.5 s of clicks hold less than half a period, rate and
-     phase come from the curves: drowaudio's Rate < 0.02, 7 dB). Not covered: ZynChorus (LFO shape and randomness are controls, delays beyond 18 ms move faster
+     (no feedback found). Then (1 Dec): renders whose shape is not the plugin's measured again with it (a shallow
+     triangle fits a sine as well: drowaudio's lowest Intensity was left out, the curve put its delay at 0 instead
+     of 8 samples – random combination 7, 5.4 dB, gone); LFOs too slow for a period in the clicks (< ~1 Hz) measured
+     with the curves' centre and depth (rate and phase from the stretch of the sweep); feedback up to 0.99 (the
+     slowest, most resonant setting 6.4 → 4.4 dB); the percentile away from zero for a negative gain; and a product of
+     two controls in the curves (gx_flanger's feedback is FEEDBACK times MIX in effect, its sign flips with MIX: 87 →
+     152 of 282 renders explained). drowaudio-flanger 0.29 / 0.65 (0.81) dB, gx_flanger 0.47 / 0.68 (0.90) dB,
+     GxChorus unchanged. Left: the worst settings at 4–4.7 dB, all with feedback near its limit. Not covered: ZynChorus (LFO shape and randomness are controls, delays beyond 18 ms move faster
      than the clicks can follow), gxtubevibrato (its delay moves in steps every 0.1 s), phasers
    - Open: phasers (an allpass chain moved by an LFO);
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
