@@ -497,7 +497,14 @@ vst-cloner/
      9.8 dB (the clone 8.7 dB narrower) → 0.94 / 1.29 (1.53) dB, stereo 2.3 dB, as wide as the original;
      gx_flanger: 2.20 dB unseen without the path → 0.58 / 0.84 (1.05) dB, error 21 → 9.7 %; drowaudio-flanger
      (triangle): 3.14 dB → 0.85 / 1.57 (1.90) dB. No path (correctly) for gx_phaser, gx_tremolo, gxts9, ZamDelay,
-     MVerb, ZamGate. Not covered: ZynChorus (LFO shape and randomness are controls, delays beyond 18 ms move faster
+     MVerb, ZamGate. Feedback ✔ (1 Dec): drowaudio's worst settings all had Feedback ≥ 0.9 (median error 3 % below
+     0.2, 50 % above 0.8) – the path gave only the first repeat, the flanger's resonance (repeats at 2d, 3d …) was
+     missing. The gain from one repeat of a click to the next (sums around the repeats, 65th percentile over the
+     clicks) follows Feedback to ±0.02; training sums Σ g^(k−1) x(t − D_k), the clone runs the recursion (0.04–0.4 dB
+     apart: every pass interpolates once more). drowaudio-flanger 0.85 / 1.57 (1.90) → 0.29 / 0.67 (0.99) dB, worst
+     8.9 → 7.0 dB; gx_flanger (feedback −0.77 … 0.89) 0.58 / 0.84 (1.05) → 0.51 / 0.70 (0.97) dB; GxChorus unchanged
+     (no feedback found). Left: LFOs slower than ~0.3 Hz (the 1.5 s of clicks hold less than half a period, rate and
+     phase come from the curves: drowaudio's Rate < 0.02, 7 dB). Not covered: ZynChorus (LFO shape and randomness are controls, delays beyond 18 ms move faster
      than the clicks can follow), gxtubevibrato (its delay moves in steps every 0.1 s), phasers
    - Open: phasers (an allpass chain moved by an LFO);
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels

@@ -52,6 +52,8 @@ export interface NeuralModel {
     centre: ModulationCurve;
     depth: ModulationCurve;
     rate: ModulationCurve;
+    /** gain of the delay's output fed back into its input (a flanger's resonance); absent or null: none */
+    feedback?: ModulationCurve | null;
     phases: number[];
     lead: number;
     afterReset: number;
@@ -163,12 +165,14 @@ function modulationCurveLines(name: string, curve: ModulationCurve, kinds: (numb
 
 function modulationLines(model: NeuralModel): string[] {
   const mod = model.modulation;
-  if (!mod) return ["inline float modCentre (const float*) { return 0.0f; }", "inline float modDepth (const float*) { return 0.0f; }", "inline float modRate (const float*) { return 0.0f; }"];
+  const none = (name: string) => `inline float ${name} (const float*) { return 0.0f; }`;
+  if (!mod) return [none("modCentre"), none("modDepth"), none("modRate"), none("modFeedback")];
   return [
     "// modulation path: centre and depth of the delay (samples), LFO rate (Hz) at the trained rate (dsp/neural/modulation.py)",
     ...modulationCurveLines("modCentre", mod.centre, mod.kinds, mod.knots),
     ...modulationCurveLines("modDepth", mod.depth, mod.kinds, mod.knots),
     ...modulationCurveLines("modRate", mod.rate, mod.kinds, mod.knots),
+    ...(mod.feedback ? modulationCurveLines("modFeedback", mod.feedback, mod.kinds, mod.knots) : [none("modFeedback")]),
   ];
 }
 
@@ -289,6 +293,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr float tailPredelayMax = ${cppNumber(Math.fround(model.tail?.predelayMax ?? 0))}f;`,
     `inline constexpr double tailOnsetSeconds = ${cppNumber(model.tail?.onsetSeconds ?? 0.0005)};`,
     `inline constexpr bool modPath = ${model.modulation ? "true" : "false"};`,
+    `inline constexpr bool modFeedbackPath = ${model.modulation?.feedback ? "true" : "false"};`,
     `inline constexpr bool modTriangle = ${model.modulation?.shape === "triangle" ? "true" : "false"};`,
     `inline constexpr int modMaxDelay = ${model.modulation ? Math.max(16, Math.ceil(model.modulation.maxDelay)) : 0};`,
     `inline constexpr double modAfterReset = ${cppNumber(model.modulation?.afterReset ?? 0)};`,

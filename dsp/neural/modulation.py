@@ -57,6 +57,20 @@ TOL_PHASE = 0.6
 MIN_SHARE, MIN_RENDERS = 0.2, 16
 # lead of the LFO searched (seconds before the input)
 LEAD_RANGE = (-1.0, 4.0)
+# feedback (the delayed signal fed back into the delay, a flanger's resonance): samples summed around a repeat (a
+# repeat read between samples spreads over its neighbours, the sum stays), clicks it needs, how close the curve over
+# the knobs must come, the largest gain the clone uses, and the smallest that counts at all
+FEEDBACK_SPAN = 3
+# a repeat that sweeps fast is smeared beyond the samples summed, the later one more: the ratio comes out low on most
+# clicks, so an upper share of them (drowaudio-flanger: the 65th percentile is within 0.03 of the gain that matches the
+# spectrum best)
+FEEDBACK_PERCENTILE = 65
+MIN_FEEDBACK_CLICKS = 8
+TOL_FEEDBACK = 0.05
+MAX_FEEDBACK = 0.97
+MIN_FEEDBACK = 0.05
+# terms of the feedback's sum m(t) = Σ g^(k−1) x(t − D_k(t)) until |g|^k falls below this
+FEEDBACK_FLOOR = 0.003
 
 
 def segment(segments):
@@ -173,6 +187,42 @@ def measure(y, clicks_at, rate):
     return {"hz": hz, "centre": centre, "depth": depth, "phase": phase, "residual": residual, "shape": shape}
 
 
+def arrival(c, m, omega):
+    """time t (samples) whose repeat leaves at t, read at t − d(t) = c (fixed point: d moves slower than time)"""
+    t = c + m["centre"]
+    for _ in range(40):
+        t = c + m["centre"] + m["depth"] * float(wave(np.array(omega * t + m["phase"]), m["shape"]))
+    return t
+
+
+def feedback(y, clicks_at, rate, m):
+    """
+    the gain from one repeat of a click to the next (the delay's output fed back into its input): the sum of the
+    samples around the second repeat over that around the first, an upper percentile over the clicks; None when too few clicks
+    have both repeats before the next click (a chorus's long delay)
+    """
+    start, length, amplitude, period_seconds = clicks_at
+    period = int(round(period_seconds * rate))
+    clicks = start + period * np.arange(length // period)
+    clicks = clicks[clicks + period + FEEDBACK_SPAN + 1 < y.shape[0]]
+    r = y.astype(np.float64)
+    dry = float(np.median(r[clicks])) / amplitude
+    r = r.copy()
+    r[clicks] -= dry * amplitude
+    omega = 2 * math.pi * m["hz"] / rate
+    total = lambda t: float(r[int(round(t)) - FEEDBACK_SPAN: int(round(t)) + FEEDBACK_SPAN + 1].sum())
+    ratios = []
+    for c in clicks[1:]:
+        first = arrival(c, m, omega)
+        second = arrival(first, m, omega)
+        if first - c < FEEDBACK_SPAN + 1 or second - c > period - FEEDBACK_SPAN - 1 or second - first < 2 * FEEDBACK_SPAN + 1:
+            continue
+        a = total(first)
+        if abs(a) > 1e-3:
+            ratios.append(total(second) / a)
+    return float(np.percentile(ratios, FEEDBACK_PERCENTILE)) if len(ratios) >= MIN_FEEDBACK_CLICKS else None
+
+
 def features(cond, kinds):
     """
     echo.py's features (a constant, hat functions per continuous control, one-hot positions) and the logarithm of
@@ -287,6 +337,31 @@ def fit_curve(cond, values, kinds, ok, tolerance, scales=("linear", "log")):
     return best
 
 
+def feedback_curve(rows, renders, clicks_at, rate, kinds, emit):
+    """the feedback's gain over the knobs from the renders whose clicks show it: ("linear", weights) or None"""
+    measured = [(i, feedback(renders[i]["y"][:, ch], clicks_at, rate, m)) for i, ch, m in rows]
+    measured = [(i, g) for i, g in measured if g is not None]
+    if len(measured) < MIN_RENDERS or max(abs(g) for _, g in measured) < MIN_FEEDBACK:
+        return None
+    cond = np.stack([renders[i]["cond"] for i, _ in measured])
+    gains = np.array([g for _, g in measured])
+    found = fit_curve(cond, gains, kinds, np.ones(len(gains), dtype=bool), np.full(len(gains), TOL_FEEDBACK), scales=("linear",))
+    if found is None:
+        # no control moves it: one gain for all settings, if most agree on it
+        middle = float(np.median(gains))
+        if abs(middle) < MIN_FEEDBACK or (np.abs(gains - middle) < TOL_FEEDBACK).mean() < 0.5:
+            return None
+        weights = np.zeros(features(cond[:1], kinds).shape[1])
+        weights[0] = middle
+        found = ("linear", weights, np.abs(gains - middle) < TOL_FEEDBACK)
+    predicted = evaluate(features(cond, kinds), "linear", found[1])
+    if np.abs(predicted).max() < MIN_FEEDBACK:
+        return None
+    emit("info", message=(f"modulation path: feedback of {gains.min():.2f} … {gains.max():.2f} follows the controls in "
+                          f"{int(found[2].sum())} of {len(gains)} measured renders"))
+    return found
+
+
 def wrap(a):
     return (a + math.pi) % (2 * math.pi) - math.pi
 
@@ -390,13 +465,16 @@ def analyse(data, parameters, segments, emit):
     if count < max(MIN_RENDERS, MIN_SHARE * len(train)):
         emit("info", message=f"no modulation path: the LFO follows the controls in only {count} of {len(train)} training renders")
         return None
+    fed = feedback_curve(rows, renders, clicks_at, rate, kinds, emit)
     every = np.stack([r["cond"] for r in renders])
     c_all, d_all, w_all = F(every, "centre"), F(every, "depth"), 2 * math.pi * F(every, "rate") / rate
+    g_all = np.clip(evaluate(features(every, kinds), "linear", fed[1]), -MAX_FEEDBACK, MAX_FEEDBACK) if fed else np.zeros(len(renders))
+    shortest = 2.0 if fed else 1.0
     longest = 0.0
-    for r, c, d, w in zip(renders, c_all, d_all, w_all):
+    for r, c, d, w, g in zip(renders, c_all, d_all, w_all, g_all):
         d = max(float(d), 0.0)
-        c = max(float(c), d + 1.0)
-        r["mod"] = np.array([[c, d, w, psi[ch] + w * lead] for ch in range(channels)], dtype=np.float64)
+        c = max(float(c), d + shortest)
+        r["mod"] = np.array([[c, d, w, psi[ch] + w * lead, g] for ch in range(channels)], dtype=np.float64)
         r["modShape"] = shape
         longest = max(longest, c + d)
     emit("info", message=(f"modulation path: a {shape} LFO moves a delay of {centre.min() / rate * 1000:.1f} … {centre.max() / rate * 1000:.1f} ms at "
@@ -408,6 +486,8 @@ def analyse(data, parameters, segments, emit):
         "centre": {"scale": curves["centre"][0], "weights": [float(v) for v in curves["centre"][1]]},
         "depth": {"scale": curves["depth"][0], "weights": [float(v) for v in curves["depth"][1]]},
         "rate": {"scale": curves["rate"][0], "weights": [float(v) for v in curves["rate"][1]]},
+        # the delay's output fed back into its input (None: none): its gain over the knobs, linear
+        "feedback": {"scale": "linear", "weights": [float(v) for v in fed[1]]} if fed else None,
         # phase of each channel's LFO when the input begins is phases[ch] + ω · lead (ω in radians per sample); the
         # clone starts it at phases[ch] + ω · afterReset (the capture's pre-roll ran in between)
         "phases": [float(p) for p in psi],
@@ -419,23 +499,44 @@ def analyse(data, parameters, segments, emit):
 
 def signal(x, params, starts, length, shape="sine"):
     """
-    m(t) = x(t − d(t)) for windows: x (N,) the input on the device, params (B, 4) [centre, depth, ω, phase],
-    starts (B,) – 4-point Lagrange between the samples (echo.lagrange_weights, as the clone)
+    m(t) for windows: x (N,) the input on the device, params (B, 4 or 5) [centre, depth, ω, phase, feedback], starts
+    (B,) – 4-point Lagrange between the samples (echo.lagrange_weights, as the clone). Without feedback m(t) =
+    x(t − d(t)); with a gain g the delay's output runs through it again, m(t) = x(t − d(t)) + g · m(t − d(t)), summed
+    as Σ g^(k−1) x(t − D_k(t)) with D_1 = d(t), D_(k+1) = D_k + d(t − D_k) until |g|^k is negligible (the clone runs the
+    recursion itself; its every pass reads between samples once more, which only dulls the highest frequencies)
     """
     device = x.device
     t = torch.as_tensor(starts, device=device, dtype=torch.float64)[:, None] + torch.arange(length, device=device, dtype=torch.float64)[None]
     p = params.to(device=device, dtype=torch.float64)
-    lfo = torch.sin(p[:, 2:3] * t + p[:, 3:4])
-    if shape == "triangle":
-        lfo = (2 / math.pi) * torch.asin(torch.clamp(lfo, -1.0, 1.0))
-    d = p[:, :1] + p[:, 1:2] * lfo
-    d = torch.clamp(d, min=1.0)
-    i = torch.floor(d)
-    f = (d - i).float()
-    out = torch.zeros(t.shape, device=device, dtype=torch.float32)
+    g = p[:, 4:5] if p.shape[1] > 4 else torch.zeros_like(p[:, :1])
+    shortest = 2.0 if bool((g != 0).any()) else 1.0
+
+    def delay(at):
+        lfo = torch.sin(p[:, 2:3] * at + p[:, 3:4])
+        if shape == "triangle":
+            lfo = (2 / math.pi) * torch.asin(torch.clamp(lfo, -1.0, 1.0))
+        return torch.clamp(p[:, :1] + p[:, 1:2] * lfo, min=shortest)
+
+    def read(D):
+        i = torch.floor(D)
+        f = (D - i).float()
+        out = torch.zeros(t.shape, device=device, dtype=torch.float32)
+        for k, h in zip((-1, 0, 1, 2), echopath.lagrange_weights(f)):
+            idx = (t - i - k).long()
+            valid = (idx >= 0) & (idx < n)
+            out = out + h * torch.where(valid, x[idx.clamp(0, n - 1)], torch.zeros((), device=device))
+        return out
+
     n = x.shape[0]
-    for k, h in zip((-1, 0, 1, 2), echopath.lagrange_weights(f)):
-        idx = (t - i - k).long()
-        valid = (idx >= 0) & (idx < n)
-        out = out + h * torch.where(valid, x[idx.clamp(0, n - 1)], torch.zeros((), device=device))
+    largest = float(g.abs().max())
+    terms = 1 if largest == 0 else min(400, int(math.ceil(math.log(FEEDBACK_FLOOR) / math.log(largest))) + 1)
+    D = delay(t)
+    out = read(D)
+    weight = torch.ones_like(g)
+    for _ in range(terms - 1):
+        weight = weight * g
+        D = D + delay(t - D)
+        if bool((t - D < -4).all()):
+            break
+        out = out + weight.float() * read(D)
     return out

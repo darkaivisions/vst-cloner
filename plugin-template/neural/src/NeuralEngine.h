@@ -25,11 +25,13 @@
 //
 // Modulation path (modPath, dsp/neural/modulation.py): the input through a delay an LFO moves, added to the output
 // beside the network with a wet level from film()'s last row:
-//   m(t) = x(t − d(t)),   d(t) = centre + depth · lfo(phase(t)),   phase += 2π · rate / trainedSampleRate per sample
+//   m(t) = x(t − d(t)) (+ g · m(t − d(t))),   d(t) = centre + depth · lfo(phase(t)),   phase += 2π · rate / trainedSampleRate per sample
 // lfo is a sine, or (modTriangle) a triangle with the sine's peaks and zero crossings: (2/π) · asin(sin(phase))
 // centre, depth and rate follow the knobs (modCentre, modDepth, modRate); each channel's LFO starts at
 // modPhases[channel] + ω · modAfterReset after a reset, as the original's did in the capture. Read between samples with
-// the same 4-point Lagrange interpolation as the echo.
+// the same 4-point Lagrange interpolation as the echo. With modFeedbackPath the delay's output goes back into its input
+// with a gain from the knobs (modFeedback, a flanger's resonance): the line holds x + g · m, and d stays ≥ 2 so the
+// read never needs the sample being written.
 
 #include "CloneModel.h"
 
@@ -68,7 +70,7 @@ namespace vch
         int echoDelay = 2;
         std::array<float, 4> echoTaps { 0.0f, 1.0f, 0.0f, 0.0f };
         // modulation path: wet level, centre and depth of the delay (samples), LFO step (radians per sample)
-        float modWet = 0.0f, modCentre = 1.0f, modDepth = 0.0f;
+        float modWet = 0.0f, modCentre = 1.0f, modDepth = 0.0f, modFeedback = 0.0f;
         double modOmega = 0.0;
     };
 
@@ -186,9 +188,12 @@ namespace vch
         {
             // the wet level is the last row (no output gain: it is added beside the network, as in training)
             out.modWet = film (2 * H + 2 + (echoPath ? 12 : 0) + tailRowCount);
+            constexpr float shortest = modFeedbackPath ? 2.0f : 1.0f;
             out.modDepth = std::max (modDepth (knobs), 0.0f);
-            out.modCentre = std::clamp (std::max (modCentre (knobs), out.modDepth + 1.0f), 1.0f, (float) modMaxDelay - out.modDepth);
-            out.modDepth = std::min (out.modDepth, out.modCentre - 1.0f);
+            out.modCentre = std::clamp (std::max (modCentre (knobs), out.modDepth + shortest), shortest, (float) modMaxDelay - out.modDepth);
+            out.modDepth = std::min (out.modDepth, out.modCentre - shortest);
+            // (modulation.py's MAX_FEEDBACK)
+            out.modFeedback = std::clamp (modFeedback (knobs), -0.97f, 0.97f);
             out.modOmega = 2.0 * 3.14159265358979323846 * (double) modRate (knobs) / trainedSampleRate;
         }
     }
@@ -274,7 +279,8 @@ namespace vch
                     modPhase += twoPi;
                 modStarted = true;
             }
-            modLine[(size_t) modWrite] = x;
+            if constexpr (! modFeedbackPath)
+                modLine[(size_t) modWrite] = x;
             float lfo;
             if constexpr (modTriangle)
             {
@@ -284,7 +290,7 @@ namespace vch
             }
             else
                 lfo = (float) std::sin (modPhase);
-            const float d = std::max (k.modCentre + k.modDepth * lfo, 1.0f);
+            const float d = std::max (k.modCentre + k.modDepth * lfo, modFeedbackPath ? 2.0f : 1.0f);
             const float whole = std::floor (d);
             const float f = d - whole;
             const int i = (int) whole;
@@ -293,6 +299,8 @@ namespace vch
             float m = 0.0f;
             for (int t = 0; t < 4; ++t)
                 m += taps[t] * modLine[(size_t) ((modWrite - (i - 1 + t)) & mask)];
+            if constexpr (modFeedbackPath)
+                modLine[(size_t) modWrite] = x + k.modFeedback * m;
             modWrite = (modWrite + 1) & mask;
             modPhase += k.modOmega;
             if (modPhase >= twoPi)

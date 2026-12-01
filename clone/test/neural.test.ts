@@ -246,6 +246,13 @@ test("universal clone with a modulation path: LFO curves over the knobs, a wet r
   const { header } = generateNeuralHeader(model, parameters, "Test");
   assert.match(header, /modPath = true;/);
   assert.match(header, /modTriangle = false;/);
+  // no feedback (a model from before it, or null): a stub returning 0; with one, its curve
+  assert.match(header, /modFeedbackPath = false;/);
+  assert.match(header, /inline float modFeedback \(const float\*\) \{ return 0\.0f; \}/);
+  const fed = generateNeuralHeader({ ...model, modulation: { ...model.modulation!, feedback: { scale: "linear", weights: curve(0.25) } } }, parameters, "Test").header;
+  assert.match(fed, /modFeedbackPath = true;/);
+  assert.match(fed, /inline float modFeedback \(const float\* knobs\)\n\{\n    float sum = 0\.25f;/);
+  assert.match(generateNeuralHeader({ ...model, modulation: { ...model.modulation!, feedback: null } }, parameters, "Test").header, /modFeedbackPath = false;/);
   assert.match(generateNeuralHeader({ ...model, modulation: { ...model.modulation!, shape: "triangle" } }, parameters, "Test").header, /modTriangle = true;/);
   assert.match(header, /modMaxDelay = 1000;/);
   assert.match(header, /modPhases\[2\] = \{ 0\.0, 1\.5708 \}/);
