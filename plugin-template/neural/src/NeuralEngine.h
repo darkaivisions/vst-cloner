@@ -53,7 +53,8 @@ namespace vch
     constexpr int H = clonemodel::hidden;
     constexpr int C = clonemodel::numConditions;
     constexpr int F = clonemodel::filmHidden;
-    constexpr int E = clonemodel::envelopeFeatures;
+    // LSTM inputs between the sample (and echo) and the knobs: level followers, then the LFO path's sin θ, cos θ
+    constexpr int E = clonemodel::envelopeFeatures + clonemodel::lfoInputs;
 
     struct NeuralConditions
     {
@@ -72,6 +73,8 @@ namespace vch
         // modulation path: wet level, centre and depth of the delay (samples), LFO step (radians per sample)
         float modWet = 0.0f, modCentre = 1.0f, modDepth = 0.0f, modFeedback = 0.0f;
         double modOmega = 0.0;
+        // LFO path: the LFO's step (radians per sample)
+        double lfoOmega = 0.0;
     };
 
     /** smallest power of two that holds the longest modulated delay and the interpolation taps */
@@ -196,6 +199,10 @@ namespace vch
             out.modFeedback = std::clamp (modFeedback (knobs), -0.99f, 0.99f);
             out.modOmega = 2.0 * 3.14159265358979323846 * (double) modRate (knobs) / trainedSampleRate;
         }
+        if constexpr (lfoInputs > 0)
+        {
+            out.lfoOmega = 2.0 * 3.14159265358979323846 * (double) lfoRate (knobs) / trainedSampleRate;
+        }
     }
 
     /** State of one channel. */
@@ -216,6 +223,9 @@ namespace vch
         int modWrite = 0;
         double modPhase = 0.0;
         bool modStarted = false;
+        // LFO path: the LFO's phase (from the reset on, as modPhase)
+        double lfoPhase = 0.0;
+        bool lfoStarted = false;
         int channel = 0;
 
         static std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> silentPeaks()
@@ -223,6 +233,25 @@ namespace vch
             std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> p {};
             p.fill (clonemodel::envelopeFloorDb);
             return p;
+        }
+
+        /** the LFO path's inputs for this sample (sin θ, cos θ after the level followers); advances the LFO */
+        void lfo (const NeuralConditions& k)
+        {
+            using namespace clonemodel;
+            constexpr double twoPi = 2.0 * 3.14159265358979323846;
+            if (! lfoStarted)
+            {
+                lfoPhase = std::fmod (lfoPhases[std::min (channel, lfoPhaseCount - 1)] + k.lfoOmega * lfoAfterReset, twoPi);
+                if (lfoPhase < 0.0)
+                    lfoPhase += twoPi;
+                lfoStarted = true;
+            }
+            env[(size_t) envelopeFeatures] = (float) std::sin (lfoPhase);
+            env[(size_t) envelopeFeatures + 1] = (float) std::cos (lfoPhase);
+            lfoPhase += k.lfoOmega;
+            if (lfoPhase >= twoPi)
+                lfoPhase -= twoPi;
         }
 
         void follow (float x)
@@ -264,6 +293,7 @@ namespace vch
             std::fill (modLine.begin(), modLine.end(), 0.0f);
             modWrite = 0;
             modStarted = false;
+            lfoStarted = false;
         }
 
         /** the input through the LFO-moved delay, times its wet level; advances the LFO */
@@ -319,8 +349,10 @@ namespace vch
     private:
         float network (float x, const NeuralConditions& k)
         {
-            if constexpr (E > 0)
+            if constexpr (clonemodel::envelopeFeatures > 0)
                 follow (x);
+            if constexpr (clonemodel::lfoInputs > 0)
+                lfo (k);
             if constexpr (! clonemodel::echoPath)
                 return step (h.data(), c.data(), gates.data(), x, 0.0f, env.data(), k);
             else

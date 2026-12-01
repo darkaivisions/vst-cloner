@@ -29,6 +29,7 @@ import torch
 import echo as echopath
 import envelope as levels
 import modulation as modpath
+import lfo as lfopath
 import reverb as tailpath
 
 
@@ -145,8 +146,10 @@ class Model(torch.nn.Module):
     The knobs only change when a control moves, so the plugin computes film() per block, not per sample.
     """
 
-    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False, envelope=False, mod=False):
+    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False, envelope=False, mod=False, lfo=0):
         super().__init__()
+        # with an LFO path (lfo.py) the LSTM also hears sin θ and cos θ of the LFO's phase, after the level followers
+        self.lfo = lfo
         # with a modulation path (modulation.py) m(t), the input through the LFO-moved delay, is added to the output
         # beside the network (like the tail) with a wet level from film(): one row after all others
         self.mod = mod
@@ -159,7 +162,7 @@ class Model(torch.nn.Module):
         # with a tail path (reverb.py) film() also sets the tail's level and decay per band and its predelay: rows after
         # those of the echo path
         self.tail = tail
-        self.lstm = torch.nn.LSTM(1 + int(echo) + (levels.FEATURES if envelope else 0) + conditions, hidden, batch_first=True)
+        self.lstm = torch.nn.LSTM(1 + int(echo) + (levels.FEATURES if envelope else 0) + lfo + conditions, hidden, batch_first=True)
         self.film1 = torch.nn.Linear(max(1, conditions), film_hidden)
         self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0) + (tailpath.ROWS if tail else 0) + int(mod))
         self.dense = torch.nn.Linear(hidden, outputs)
@@ -229,9 +232,9 @@ class Model(torch.nn.Module):
         return echopath.echo_signal(Xf, lag, g, filter_in, filter_loop)
 
     def forward(self, x, cond, state=None, w=None, env=None):
-        # x, w: (batch, time, 1), env: (batch, time, levels.FEATURES), cond: (batch, cond)
+        # x, w: (batch, time, 1), env: (batch, time, level followers + LFO inputs), cond: (batch, cond)
         c = cond.unsqueeze(1).expand(-1, x.shape[1], -1)
-        inputs = [x] + ([w] if self.echo else []) + ([env] if self.envelope else []) + [c]
+        inputs = [x] + ([w] if self.echo else []) + ([env] if self.envelope or self.lfo else []) + [c]
         h, state = self.lstm(torch.cat(inputs, dim=2), state)
         if not self.use_film:
             return self.dense(h) + x, state
@@ -324,9 +327,15 @@ def mod_windows(xg, chosen, starts, length):
     return modpath.signal(xg, params, starts, length, chosen[0][0]["modShape"])[:, :, None]
 
 
-def envelope_windows(env, starts, length, device):
-    """the level followers for windows starting at `starts` (one array: every render has the same input)"""
-    return torch.from_numpy(np.stack([env[s:s + length] for s in starts])).to(device)
+def envelope_windows(env, starts, length, device, chosen=None):
+    """
+    the level followers for windows starting at `starts` (one array: every render has the same input), then the LFO
+    path's inputs (each window's render and channel has its own LFO) when `chosen` is given
+    """
+    parts = [np.stack([env[s:s + length] for s in starts])] if env is not None else []
+    if chosen is not None:
+        parts.append(lfopath.inputs(np.stack([r["lfo"][ch] for r, ch in chosen]), starts, length))
+    return torch.from_numpy(np.concatenate(parts, axis=2)).to(device)
 
 
 class Streams:
@@ -374,18 +383,21 @@ def evaluate(model, renders, device, channels, noise=None, rate=48000, env=None,
         x = torch.from_numpy(r["x"]).to(device)[None, :, None]
         cond = torch.from_numpy(r["cond"]).to(device)[None]
         w = model.echo_signal(r["Xf"][None], torch.tensor([r["lag"]], device=device, dtype=torch.float32), cond)[:, :x.shape[1], None] if model.echo else None
-        e = torch.from_numpy(env[:x.shape[1]]).to(device)[None] if model.envelope else None
-        state = None
-        outs = []
-        # (cuDNN refuses very long sequences: chunks of 8192 with the state carried on give the same result)
-        for i in range(0, x.shape[1], 8192):
-            y, state = model(x[:, i:i + 8192].contiguous(), cond, state, w[:, i:i + 8192].contiguous() if w is not None else None,
-                             e[:, i:i + 8192].contiguous() if e is not None else None)
-            outs.append(y)
-        lstm_pred = torch.cat(outs, dim=1)[0, :, 0]
+        lstm_preds = []
+        # with an LFO path every channel has its own LFO phase: the network runs once per channel
+        for ch in range(channels if model.lfo else 1):
+            e = envelope_windows(env if model.envelope else None, [0], x.shape[1], device, [(r, ch)] if model.lfo else None) if model.envelope or model.lfo else None
+            state = None
+            outs = []
+            # (cuDNN refuses very long sequences: chunks of 8192 with the state carried on give the same result)
+            for i in range(0, x.shape[1], 8192):
+                y, state = model(x[:, i:i + 8192].contiguous(), cond, state, w[:, i:i + 8192].contiguous() if w is not None else None,
+                                 e[:, i:i + 8192].contiguous() if e is not None else None)
+                outs.append(y)
+            lstm_preds.append(torch.cat(outs, dim=1)[0, :, 0])
         errors, spectral = [], []
         for ch in range(channels):
-            pred = lstm_pred
+            pred = lstm_preds[ch if model.lfo else 0]
             if model.mod:
                 # every channel has its own LFO phase
                 pred = pred + model.mod_wet(cond)[0] * mod_windows(xg[:x.shape[1]], [(r, ch)], [0], x.shape[1])[0, :, 0]
@@ -399,7 +411,7 @@ def evaluate(model, renders, device, channels, noise=None, rate=48000, env=None,
     return results
 
 
-def export(model, meta, path, echo_model=None, rate=48000, mod_model=None):
+def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_model=None):
     """Weights in RTNeural's layout: LSTM W (in×4h), U (h×4h), b (4h, input + recurrent bias), gate order i f g o."""
     lstm, dense = model.lstm, model.dense
     hidden = lstm.hidden_size
@@ -431,6 +443,9 @@ def export(model, meta, path, echo_model=None, rate=48000, mod_model=None):
     if mod_model is not None:
         # LFO models (modulation.py); m(t) is added to the output with film()'s last row as its wet level
         data["modulation"] = mod_model
+    if lfo_model is not None:
+        # the LFO (lfo.py): sin θ, cos θ as LSTM inputs after the level followers, before the knobs
+        data["lfo"] = lfo_model
     if model.envelope:
         # level followers: LSTM inputs after x (and the echo path's w), before the knobs
         data["envelope"] = {**levels.describe(rate), "features": levels.FEATURES}
@@ -462,6 +477,7 @@ def main():
     parser.add_argument("--echo", type=int, default=1, help="0: no echo path even where the renders show one")
     parser.add_argument("--tail", type=int, default=1, help="0: no tail path even where the renders keep a reverb tail")
     parser.add_argument("--envelope", type=int, default=1, help="0: no level followers as inputs")
+    parser.add_argument("--lfo", type=int, default=1, help="0: no LFO path (an LFO's phase as inputs)")
     parser.add_argument("--modulation", type=int, default=1, help="0: no modulation path even where the clicks show an LFO-moved delay")
     args = parser.parse_args()
 
@@ -503,12 +519,18 @@ def main():
         if args.mode == "stream":
             emit("info", message="the modulation path trains on windows, not streams")
             args.mode = "windows"
+    lfo_model = None
+    if args.lfo and mod_model is None:
+        lfo_model = lfopath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], data["segments"], emit)
+        if lfo_model is not None and args.mode == "stream":
+            emit("info", message="the LFO path trains on windows, not streams")
+            args.mode = "windows"
     env = None
     if args.envelope:
         longest = max((r["x"] for r in data["renders"]), key=lambda v: v.shape[0])
         env = levels.features(longest, data["rate"])
     model = Model(len(data["selected"]), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None, tail=tail,
-                  envelope=env is not None, mod=mod_model is not None).to(device)
+                  envelope=env is not None, mod=mod_model is not None, lfo=lfopath.INPUTS if lfo_model is not None else 0).to(device)
     rate = data["rate"]
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     started = time.time()
@@ -543,7 +565,7 @@ def main():
             x, y, c, power, chosen, starts = batches(train, channels, args.window, args.warmup, args.batch, rng, per)
             x, y, c, power = (torch.from_numpy(a).to(device) for a in (x, y, c, power))
             w = echo_windows(model, chosen, starts, x.shape[1], per, device) if model.echo else None
-            e = envelope_windows(env, starts, x.shape[1], device) if model.envelope else None
+            e = envelope_windows(env, starts, x.shape[1], device, chosen if model.lfo else None) if model.envelope or model.lfo else None
             pred, _ = model(x, c, None, w, e)
             p, t = pred[:, args.warmup:], y[:, args.warmup:]
         base = esr(p, t, power).mean() if args.loss == "render" else ((emphasis(p) - emphasis(t)) ** 2).sum() / ((emphasis(t) ** 2).sum() + 1e-8)
@@ -603,7 +625,7 @@ def main():
     train_results = evaluate(model, train, device, channels, noise, rate, env, xg)
     validate_results = evaluate(model, validate, device, channels, noise, rate, env, xg)
     path = os.path.join(args.out, "model.json")
-    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"]}, path, echo_model, data["rate"], mod_model)
+    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"]}, path, echo_model, data["rate"], mod_model, lfo_model)
     if os.environ.get("VCH_NEURAL_DEBUG"):
         for r in sorted(train_results + validate_results, key=lambda r: r["esr"]):
             emit("info", message=f"{r['id']} {r['label']}: ESR {r['esr']:.4f} spectrum {r['spectralDb']:.2f} dB")

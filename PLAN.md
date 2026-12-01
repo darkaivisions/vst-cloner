@@ -512,7 +512,19 @@ vst-cloner/
      152 of 282 renders explained). drowaudio-flanger 0.29 / 0.65 (0.81) dB, gx_flanger 0.47 / 0.68 (0.90) dB,
      GxChorus unchanged. Left: the worst settings at 4–4.7 dB, all with feedback near its limit. Not covered: ZynChorus (LFO shape and randomness are controls, delays beyond 18 ms move faster
      than the clicks can follow), gxtubevibrato (its delay moves in steps every 0.1 s), phasers
-   - Open: phasers (an allpass chain moved by an LFO);
+   - LFO path ✔ (1 Dec) – phasers: an allpass chain fitted to the clicks' answers did not explain gx_phaser (31–44 %
+     left over with up to four second-order sections), and every phaser is built differently. Instead the LFO is read
+     off the clicks – a scalar of every answer (its lag-1 correlation: where the notches stand; the ringing's energy;
+     the click's own level for a tremolo) follows a sine, 95 % explained – its rate follows the knobs (the modulation
+     path's curves), its phase one lead for all renders (0.507 s as GxChorus's). The LSTM hears sin θ and cos θ after
+     the level followers and learns what the LFO does; the clone runs the LFO from its reset. gx_phaser: mean error
+     14.9 → 3.95 %, unseen 15.7 → 3.2 %, settings off by half the signal or more 38 → 3 (C++ clone). Left: mostly wet
+     with a slow LFO (< 3 Hz, the clicks hold under 1.5 periods). Looked for only without a modulation path; no path
+     (correctly) for gxts9, ZamDelay, MVerb, ZamGate, gxtubevibrato. Not covered: ZynPhaser (rate follows the knobs
+     in 137 of 197 renders, but its LFO's phase is not tied to the reset – 18 renders line up; as ZynChorus),
+     gx_tremolo (its Reset control restarts the LFO on every click, rates above 25 Hz alias at the clicks' 50 Hz:
+     49 of 251 renders measured)
+   - Open:
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
      differently (one network for both channels now); hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with

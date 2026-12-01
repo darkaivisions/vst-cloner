@@ -95,7 +95,7 @@ export async function verifyNeuralClone(
     channels,
     // an LFO restarts with the plugin: with the capture's pre-roll the clone's is in the same phase as the original's
     // when the input begins (otherwise a short one saves time)
-    prerollSeconds: model.modulation ? profile.manifest.capture.prerollSeconds : 0.1,
+    prerollSeconds: model.modulation || model.lfo ? profile.manifest.capture.prerollSeconds : 0.1,
     tailSeconds: profile.manifest.capture.tailSeconds,
     input: "input.wav",
     renders: renders.map((r) => ({

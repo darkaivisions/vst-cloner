@@ -44,6 +44,20 @@ export interface NeuralModel {
    * (Hz) follow the knobs through additive curves as the echo time's, with the logarithm of every continuous control
    * as one more feature after all others. Each channel's LFO starts at phases[ch] + ω · afterReset.
    */
+  /**
+   * LFO path (dsp/neural/lfo.py): sin θ and cos θ of an LFO's phase as LSTM inputs after the level followers. Its rate
+   * (Hz) follows the knobs as the modulation path's curves; each channel's LFO starts at phases[ch] + ω · afterReset.
+   */
+  lfo?: {
+    feature: string;
+    inputs: number;
+    kinds: (number[] | null)[];
+    knots: number;
+    rate: ModulationCurve;
+    phases: number[];
+    lead: number;
+    afterReset: number;
+  };
   modulation?: {
     /** the LFO's shape (models from before triangles: a sine) */
     shape?: "sine" | "triangle";
@@ -243,11 +257,14 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   const envelope = model.envelope;
   const E = envelope ? envelope.peakDecayDb.length + envelope.rmsSmooth.length : 0;
   if (envelope && E !== envelope.features) throw new Error(`model.json: ${envelope.features} level followers, but ${E} described`);
-  if (W.length !== 1 + echoInputs + E + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + E + C}×${gates}`);
+  const lfo = model.lfo;
+  const LF = lfo ? lfo.inputs : 0;
+  if (lfo && LF !== 2) throw new Error(`model.json: the LFO path has ${LF} inputs, the clone computes 2 (sin, cos)`);
+  if (W.length !== 1 + echoInputs + E + LF + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + E + LF + C}×${gates}`);
   // U is hidden × 4·hidden (h_k → gate j): kept like that, the engine adds one such row per h component
   const uRows = model.lstm.U.flat();
   // knob weights: Wc[c][j]
-  const wc = W.slice(1 + echoInputs + E).flat();
+  const wc = W.slice(1 + echoInputs + E + LF).flat();
   const doubles = (values: number[]) => (values.length ? values : [0]).map((v) => cppNumber(v)).join(", ");
   const filmHidden = model.film.W1.length;
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
@@ -293,7 +310,12 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr double envelopeOffsetDb = ${cppNumber(envelope?.offsetDb ?? 0)};`,
     `inline constexpr double envelopeScaleDb = ${cppNumber(envelope?.scaleDb ?? 1)};`,
     `inline constexpr double envelopeFloorDb = ${cppNumber(envelope?.floorDb ?? -120)};`,
-    `inline const float lstmWenv[${Math.max(1, E) * gates}] = { ${E ? floats(W.slice(1 + echoInputs, 1 + echoInputs + E).flat()) : floats(new Array(gates).fill(0))} };`,
+    `inline constexpr int lfoInputs = ${LF};`,
+    `inline constexpr double lfoAfterReset = ${cppNumber(lfo?.afterReset ?? 0)};`,
+    `inline constexpr int lfoPhaseCount = ${Math.max(1, lfo?.phases.length ?? 0)};`,
+    `inline constexpr double lfoPhases[${Math.max(1, lfo?.phases.length ?? 0)}] = { ${(lfo?.phases.length ? lfo.phases : [0]).map(cppNumber).join(", ")} };`,
+    `// level followers, then the LFO's sin θ and cos θ`,
+    `inline const float lstmWenv[${Math.max(1, E + LF) * gates}] = { ${E + LF ? floats(W.slice(1 + echoInputs, 1 + echoInputs + E + LF).flat()) : floats(new Array(gates).fill(0))} };`,
     `inline constexpr bool tailPath = ${model.tail ? "true" : "false"};`,
     `inline constexpr int tailRowCount = ${tailRows};`,
     `inline constexpr bool tailAmount = ${model.tail?.amount ? "true" : "false"};`,
@@ -322,6 +344,9 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     ...snapLines(model),
     ...echoLines(model),
     ...modulationLines(model),
+    ...(lfo
+      ? ["// LFO path: the LFO's rate (Hz) at the trained rate (dsp/neural/lfo.py)", ...modulationCurveLines("lfoRate", lfo.rate, lfo.kinds, lfo.knots)]
+      : ["inline float lfoRate (const float*) { return 0.0f; }"]),
     "} // namespace clonemodel",
     "",
   ];

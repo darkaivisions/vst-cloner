@@ -273,6 +273,38 @@ test("universal clone with a modulation path: LFO curves over the knobs, a wet r
   assert.match(plain, /modPath = false;/);
 });
 
+test("universal clone with an LFO path: sin and cos of its phase as LSTM inputs before the knobs, its rate a curve", () => {
+  const H = 2;
+  const knots = 24;
+  const curve = (constant: number) => {
+    const weights = new Array(1 + 2 * (knots - 1) + 2).fill(0);
+    weights[0] = constant;
+    return weights;
+  };
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [1, 3], names: ["Mix", "Speed"], hidden: H, inputs: 5, outputs: 1,
+    // x, sin, cos, then the two knobs
+    lstm: { W: [row(1), row(7), row(8), row(2), row(3)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1, 0]], b1: [0], W2: Array.from({ length: 2 * H + 1 + 1 }, () => [0]), b2: new Array(2 * H + 1 + 1).fill(0) },
+    lfo: { feature: "lag1", inputs: 2, kinds: [null, null], knots, rate: { scale: "linear", weights: curve(4.5) }, phases: [0.25], lead: 24338, afterReset: 338 },
+  };
+  const parameters = [parameter(1, "Mix"), parameter(3, "Speed")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /lfoInputs = 2;/);
+  assert.match(header, /lfoAfterReset = 338\.0;/);
+  assert.match(header, /lfoPhases\[1\] = \{ 0\.25 \}/);
+  assert.match(header, /inline float lfoRate \(const float\* knobs\)\n\{\n    float sum = 4\.5f;/);
+  // the sin and cos rows sit with the level followers, the knobs after them
+  assert.match(header, /lstmWenv\[16\] = \{ 7\.0, 7\.0, 7\.0, 7\.0, 7\.0, 7\.0, 7\.0, 7\.0, 8\.0/);
+  assert.match(header, /lstmWc\[16\] = \{ 2\.0/);
+  assert.throws(() => generateNeuralHeader({ ...model, lfo: undefined }, parameters, "Test"), /LSTM input weights are 5×8, expected 3×8/);
+  const plain = generateNeuralHeader({ ...model, lfo: undefined, inputs: 3, lstm: { ...model.lstm, W: [row(1), row(2), row(3)] } }, parameters, "Test").header;
+  assert.match(plain, /lfoInputs = 0;/);
+  assert.match(plain, /inline float lfoRate \(const float\*\) \{ return 0\.0f; \}/);
+});
+
 test("the universal test signal ends with a train of clicks that traces an LFO", () => {
   const specs = neuralSegmentSpecs(48000);
   const clicks = specs.find((s) => s.kind === "clicks");
