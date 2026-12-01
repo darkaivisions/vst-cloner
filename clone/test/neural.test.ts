@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { Parameter } from "@vst-cloner/profile";
-import { DEFAULT_PLAN, KEEP_SILENT_SHARE, silentToReplace } from "@vst-cloner/capture";
+import { DEFAULT_PLAN, KEEP_SILENT_SHARE, neuralSegmentSpecs, silentToReplace } from "@vst-cloner/capture";
 import { MAX_NEURAL_CONTROLS, NEURAL_SURVEY_POINTS, neuralControls, neuralRenderCounts, neuralSurvey, outputPositions, planNeural, replaceNeural } from "../src/neural/plan.ts";
 import { generateNeuralHeader, type NeuralModel } from "../src/neural/codegen.ts";
 import { formatNeuralVerify, neuralReportVerdict, neuralVerdict, spectralVerdict } from "../src/neural/workflow.ts";
@@ -216,6 +216,62 @@ test("universal clone with a tail path: newer models carry a linear amount on th
   assert.match(amount, /tailAmount = true;/);
   // the row count must match
   assert.throws(() => generateNeuralHeader({ ...model, tail: { ...model.tail!, amount: true } }, parameters, "Test"), /FiLM output/);
+});
+
+test("universal clone with a modulation path: LFO curves over the knobs, a wet row after all others", () => {
+  const H = 2;
+  const filmRows = 2 * H + 1 + 1 + 1;
+  const knots = 24;
+  // centre: constant 480 samples; depth: log scale, the log of the second knob; rate: linear in the first knob
+  const curve = (constant: number, at: Record<number, number> = {}) => {
+    const weights = new Array(1 + 2 * (knots - 1) + 2).fill(0);
+    weights[0] = constant;
+    for (const [k, v] of Object.entries(at)) weights[Number(k)] = v;
+    return weights;
+  };
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [1, 3], names: ["Depth", "Freq"], hidden: H, inputs: 3, outputs: 1,
+    lstm: { W: [new Array(4 * H).fill(1), new Array(4 * H).fill(2), new Array(4 * H).fill(3)], U: [new Array(4 * H).fill(0), new Array(4 * H).fill(0)], b: new Array(4 * H).fill(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1, 0]], b1: [0], W2: Array.from({ length: filmRows }, () => [0]), b2: new Array(filmRows).fill(0) },
+    modulation: {
+      kinds: [null, null], knots,
+      centre: { scale: "linear", weights: curve(480) },
+      depth: { scale: "log", weights: curve(Math.log(10), { [1 + 2 * (knots - 1)]: 1 }) },
+      rate: { scale: "linear", weights: curve(0.1, { [knots - 1 + knots - 1]: 9.9 }) },
+      phases: [0, 1.5708], lead: 24324, afterReset: 324, maxDelay: 1000,
+    },
+  };
+  const parameters = [parameter(1, "Depth"), parameter(3, "Freq")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /modPath = true;/);
+  assert.match(header, /modTriangle = false;/);
+  assert.match(generateNeuralHeader({ ...model, modulation: { ...model.modulation!, shape: "triangle" } }, parameters, "Test").header, /modTriangle = true;/);
+  assert.match(header, /modMaxDelay = 1000;/);
+  assert.match(header, /modPhases\[2\] = \{ 0\.0, 1\.5708 \}/);
+  assert.match(header, /modAfterReset = 324\.0;/);
+  // the depth is the exponential of its log feature; a control that takes no part leaves no curve behind
+  assert.match(header, /inline float modDepth[^}]*std::log \(std::max \(knobs\[0\], 0\.001f\)\)/);
+  assert.match(header, /inline float modCentre \(const float\* knobs\)\n\{\n    float sum = 480\.0f;\n    return sum;/);
+  assert.match(header, /inline float modRate[^]*curve\[24\][^]*knobs\[1\]/);
+  // the film rows include the wet level; a model without the row is refused
+  assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test"), /FiLM output/);
+  assert.throws(() => generateNeuralHeader({ ...model, modulation: { ...model.modulation!, rate: { scale: "linear", weights: [1] } } }, parameters, "Test"), /modRate has 1 weights/);
+  const plain = generateNeuralHeader({ ...model, modulation: undefined, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test").header;
+  assert.match(plain, /modPath = false;/);
+});
+
+test("the universal test signal ends with a train of clicks that traces an LFO", () => {
+  const specs = neuralSegmentSpecs(48000);
+  const clicks = specs.find((s) => s.kind === "clicks");
+  assert.ok(clicks);
+  assert.equal(clicks.params?.periodSeconds, 0.02);
+  assert.ok(clicks.seconds >= 1);
+});
+
+test("a clone with a modulated delay is judged by how it sounds as well", () => {
+  const report = { clone: "x", renders: 2, esr: 0.3, median: 0.27, outliers: 0, spectralDb: { mean: 1.6, median: 1.5 }, worst: [], settings: [] };
+  assert.equal(neuralReportVerdict({ ...report, phaseBlind: true }), spectralVerdict(1.5));
 });
 
 test("a clone with a reverb tail is judged by how it sounds, not sample by sample", () => {

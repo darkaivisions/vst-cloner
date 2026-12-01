@@ -38,7 +38,35 @@ export interface NeuralModel {
    */
   envelope?: { peakDecayDb: number[]; rmsSmooth: number[]; offsetDb: number; scaleDb: number; floorDb: number; features: number };
   echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number };
+  /**
+   * Modulation path (dsp/neural/modulation.py): the input through a delay an LFO moves, d = centre + depth · sin(phase),
+   * added to the output beside the network with film()'s last row as its wet level. Centre, depth (samples) and rate
+   * (Hz) follow the knobs through additive curves as the echo time's, with the logarithm of every continuous control
+   * as one more feature after all others. Each channel's LFO starts at phases[ch] + ω · afterReset.
+   */
+  modulation?: {
+    /** the LFO's shape (models from before triangles: a sine) */
+    shape?: "sine" | "triangle";
+    kinds: (number[] | null)[];
+    knots: number;
+    centre: ModulationCurve;
+    depth: ModulationCurve;
+    rate: ModulationCurve;
+    phases: number[];
+    lead: number;
+    afterReset: number;
+    maxDelay: number;
+  };
 }
+
+/** A curve over the knobs (modulation.py's features): weights for the constant, per control, then the logarithms. */
+export interface ModulationCurve {
+  scale: "linear" | "log";
+  weights: number[];
+}
+
+/** floor of a control's logarithm in the modulation curves (LOG_FLOOR in modulation.py) */
+const MOD_LOG_FLOOR = 1e-3;
 
 /** film() rows of the echo path: wet, feedback, two biquads of five rows (ECHO_ROWS in train.py) */
 const ECHO_ROWS = 12;
@@ -85,6 +113,63 @@ function echoLines(model: NeuralModel): string[] {
   if (column !== echo.weights.length) throw new Error(`model.json: the echo time model has ${echo.weights.length} weights, expected ${column}`);
   lines.push(`    return ${echo.scale === "log" ? "std::exp (std::clamp (sum, -50.0f, 50.0f))" : "sum"};`, "}");
   return lines;
+}
+
+/** C++ function evaluating one of the modulation path's curves for the knobs, as modulation.py's evaluate(features()). */
+function modulationCurveLines(name: string, curve: ModulationCurve, kinds: (number[] | null)[], knots: number): string[] {
+  const w = curve.weights;
+  const expected = 1 + kinds.reduce((n, kind) => n + (kind === null ? knots : kind.length - 1), 0);
+  if (w.length !== expected) throw new Error(`model.json: the modulation curve ${name} has ${w.length} weights, expected ${expected}`);
+  const lines = [`inline float ${name} (const float* knobs)`, "{", `    float sum = ${cppNumber(Math.fround(w[0]!))}f;`];
+  let column = 1;
+  kinds.forEach((kind, c) => {
+    if (kind === null) {
+      const values = [0, ...w.slice(column, column + knots - 1)];
+      column += knots - 1;
+      if (values.every((v) => v === 0)) return;
+      lines.push(
+        "    {",
+        `        static constexpr float curve[${knots}] = { ${values.map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+        `        const float v = std::clamp (knobs[${c}], 0.0f, 1.0f) * ${knots - 1}.0f;`,
+        `        const int k = std::min ((int) v, ${knots - 2});`,
+        "        const float f = v - (float) k;",
+        "        sum += curve[k] * (1.0f - f) + curve[k + 1] * f;",
+        "    }",
+      );
+    } else {
+      const values = [0, ...w.slice(column, column + kind.length - 1)];
+      column += kind.length - 1;
+      if (values.every((v) => v === 0)) return;
+      lines.push(
+        "    {",
+        `        static constexpr float at[${kind.length}] = { ${kind.map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+        `        static constexpr float value[${kind.length}] = { ${values.map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+        "        int best = 0;",
+        `        for (int i = 1; i < ${kind.length}; ++i)`,
+        `            if (std::abs (knobs[${c}] - at[i]) < std::abs (knobs[${c}] - at[best])) best = i;`,
+        "        sum += value[best];",
+        "    }",
+      );
+    }
+  });
+  kinds.forEach((kind, c) => {
+    if (kind !== null) return;
+    const v = w[column++]!;
+    if (v !== 0) lines.push(`    sum += ${cppNumber(Math.fround(v))}f * std::log (std::max (knobs[${c}], ${cppNumber(MOD_LOG_FLOOR)}f));`);
+  });
+  lines.push(`    return ${curve.scale === "log" ? "std::exp (std::clamp (sum, -50.0f, 50.0f))" : "sum"};`, "}");
+  return lines;
+}
+
+function modulationLines(model: NeuralModel): string[] {
+  const mod = model.modulation;
+  if (!mod) return ["inline float modCentre (const float*) { return 0.0f; }", "inline float modDepth (const float*) { return 0.0f; }", "inline float modRate (const float*) { return 0.0f; }"];
+  return [
+    "// modulation path: centre and depth of the delay (samples), LFO rate (Hz) at the trained rate (dsp/neural/modulation.py)",
+    ...modulationCurveLines("modCentre", mod.centre, mod.kinds, mod.knots),
+    ...modulationCurveLines("modDepth", mod.depth, mod.kinds, mod.knots),
+    ...modulationCurveLines("modRate", mod.rate, mod.kinds, mod.knots),
+  ];
 }
 
 /** C++ function that maps a conditioning input to the middle of its position, as train.py's snap() does. */
@@ -154,7 +239,8 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   const filmRows = model.film.W2.length;
   const echoRows = model.echo ? ECHO_ROWS : 0;
   const tailRows = model.tail ? 2 * model.tail.bands.length + 1 + (model.tail.amount ? 1 : 0) : 0;
-  const expected = model.echo || model.tail ? [2 * H + model.outputs + 1 + echoRows + tailRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
+  const modRows = model.modulation ? 1 : 0;
+  const expected = model.echo || model.tail || model.modulation ? [2 * H + model.outputs + 1 + echoRows + tailRows + modRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
   if (!expected.includes(filmRows)) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${expected.join(" or ")}`);
   const filmLevel = filmRows >= 2 * H + model.outputs + 1;
 
@@ -202,6 +288,12 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr float tailDecayRange[2] = { ${(model.tail?.decayRange ?? [0.01, 1]).map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
     `inline constexpr float tailPredelayMax = ${cppNumber(Math.fround(model.tail?.predelayMax ?? 0))}f;`,
     `inline constexpr double tailOnsetSeconds = ${cppNumber(model.tail?.onsetSeconds ?? 0.0005)};`,
+    `inline constexpr bool modPath = ${model.modulation ? "true" : "false"};`,
+    `inline constexpr bool modTriangle = ${model.modulation?.shape === "triangle" ? "true" : "false"};`,
+    `inline constexpr int modMaxDelay = ${model.modulation ? Math.max(16, Math.ceil(model.modulation.maxDelay)) : 0};`,
+    `inline constexpr double modAfterReset = ${cppNumber(model.modulation?.afterReset ?? 0)};`,
+    `inline constexpr int modPhaseCount = ${Math.max(1, model.modulation?.phases.length ?? 0)};`,
+    `inline constexpr double modPhases[${Math.max(1, model.modulation?.phases.length ?? 0)}] = { ${(model.modulation?.phases.length ? model.modulation.phases : [0]).map(cppNumber).join(", ")} };`,
     `inline const float lstmWc[${Math.max(1, C * gates)}] = { ${C ? floats(wc) : "0.0f"} };`,
     `inline const float lstmB[${gates}] = { ${floats(model.lstm.b)} };`,
     `inline const float lstmU[${gates * H}] = { ${floats(uRows)} };`,
@@ -213,6 +305,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline const float filmB2[${model.film.b2.length}] = { ${floats(model.film.b2)} };`,
     ...snapLines(model),
     ...echoLines(model),
+    ...modulationLines(model),
     "} // namespace clonemodel",
     "",
   ];

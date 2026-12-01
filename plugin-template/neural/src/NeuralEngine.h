@@ -22,6 +22,14 @@
 // Level followers (envelopeFeatures > 0, dsp/neural/envelope.py): more LSTM inputs (lstmWenv) computed from x alone –
 // peak followers in dB with an instant attack and a fixed fall per sample, power followers (one-pole), each scaled
 // as (dB + offset) / scale – so the network hears the level over a compressor's attack and release (up to seconds).
+//
+// Modulation path (modPath, dsp/neural/modulation.py): the input through a delay an LFO moves, added to the output
+// beside the network with a wet level from film()'s last row:
+//   m(t) = x(t − d(t)),   d(t) = centre + depth · lfo(phase(t)),   phase += 2π · rate / trainedSampleRate per sample
+// lfo is a sine, or (modTriangle) a triangle with the sine's peaks and zero crossings: (2/π) · asin(sin(phase))
+// centre, depth and rate follow the knobs (modCentre, modDepth, modRate); each channel's LFO starts at
+// modPhases[channel] + ω · modAfterReset after a reset, as the original's did in the capture. Read between samples with
+// the same 4-point Lagrange interpolation as the echo.
 
 #include "CloneModel.h"
 
@@ -59,7 +67,19 @@ namespace vch
         std::array<float, (size_t) std::max (clonemodel::tailRowCount, 1)> tailRows {};
         int echoDelay = 2;
         std::array<float, 4> echoTaps { 0.0f, 1.0f, 0.0f, 0.0f };
+        // modulation path: wet level, centre and depth of the delay (samples), LFO step (radians per sample)
+        float modWet = 0.0f, modCentre = 1.0f, modDepth = 0.0f;
+        double modOmega = 0.0;
     };
+
+    /** smallest power of two that holds the longest modulated delay and the interpolation taps */
+    constexpr int modBufferSize()
+    {
+        int n = 16;
+        while (n < clonemodel::modMaxDelay + 8)
+            n *= 2;
+        return n;
+    }
 
     /** smallest power of two that holds the longest echo and the interpolation taps */
     constexpr int echoBufferSize()
@@ -162,6 +182,15 @@ namespace vch
         // tail rows follow the level and the echo path's rows
         for (int r = 0; r < tailRowCount; ++r)
             out.tailRows[(size_t) r] = film (2 * H + 2 + (echoPath ? 12 : 0) + r);
+        if constexpr (modPath)
+        {
+            // the wet level is the last row (no output gain: it is added beside the network, as in training)
+            out.modWet = film (2 * H + 2 + (echoPath ? 12 : 0) + tailRowCount);
+            out.modDepth = std::max (modDepth (knobs), 0.0f);
+            out.modCentre = std::clamp (std::max (modCentre (knobs), out.modDepth + 1.0f), 1.0f, (float) modMaxDelay - out.modDepth);
+            out.modDepth = std::min (out.modDepth, out.modCentre - 1.0f);
+            out.modOmega = 2.0 * 3.14159265358979323846 * (double) modRate (knobs) / trainedSampleRate;
+        }
     }
 
     /** State of one channel. */
@@ -177,6 +206,12 @@ namespace vch
         std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> peak = silentPeaks();
         std::array<double, (size_t) std::max (clonemodel::envelopeRms, 1)> power {};
         std::array<float, (size_t) std::max (E, 1)> env {};
+        // modulation path: the input of the last modBufferSize() samples, the LFO's phase, which LFO (the channel)
+        std::vector<float> modLine = std::vector<float> (clonemodel::modPath ? (size_t) modBufferSize() : 0, 0.0f);
+        int modWrite = 0;
+        double modPhase = 0.0;
+        bool modStarted = false;
+        int channel = 0;
 
         static std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> silentPeaks()
         {
@@ -221,9 +256,60 @@ namespace vch
             peak = silentPeaks();
             power = {};
             env = {};
+            std::fill (modLine.begin(), modLine.end(), 0.0f);
+            modWrite = 0;
+            modStarted = false;
+        }
+
+        /** the input through the LFO-moved delay, times its wet level; advances the LFO */
+        float modulated (float x, const NeuralConditions& k)
+        {
+            using namespace clonemodel;
+            constexpr int mask = modBufferSize() - 1;
+            constexpr double twoPi = 2.0 * 3.14159265358979323846;
+            if (! modStarted)
+            {
+                modPhase = std::fmod (modPhases[std::min (channel, modPhaseCount - 1)] + k.modOmega * modAfterReset, twoPi);
+                if (modPhase < 0.0)
+                    modPhase += twoPi;
+                modStarted = true;
+            }
+            modLine[(size_t) modWrite] = x;
+            float lfo;
+            if constexpr (modTriangle)
+            {
+                // (2/π) · asin(sin θ) for θ in [0, 2π): up from 0 to 1 over the first quarter, down to −1, up to 0
+                const double u = modPhase / twoPi;
+                lfo = (float) (u < 0.25 ? 4.0 * u : u < 0.75 ? 2.0 - 4.0 * u : 4.0 * u - 4.0);
+            }
+            else
+                lfo = (float) std::sin (modPhase);
+            const float d = std::max (k.modCentre + k.modDepth * lfo, 1.0f);
+            const float whole = std::floor (d);
+            const float f = d - whole;
+            const int i = (int) whole;
+            const float taps[4] = { -f * (f - 1.0f) * (f - 2.0f) / 6.0f, (f + 1.0f) * (f - 1.0f) * (f - 2.0f) / 2.0f,
+                                    -(f + 1.0f) * f * (f - 2.0f) / 2.0f, (f + 1.0f) * f * (f - 1.0f) / 6.0f };
+            float m = 0.0f;
+            for (int t = 0; t < 4; ++t)
+                m += taps[t] * modLine[(size_t) ((modWrite - (i - 1 + t)) & mask)];
+            modWrite = (modWrite + 1) & mask;
+            modPhase += k.modOmega;
+            if (modPhase >= twoPi)
+                modPhase -= twoPi;
+            return k.modWet * m;
         }
 
         float process (float x, const NeuralConditions& k)
+        {
+            if constexpr (clonemodel::modPath)
+                return network (x, k) + modulated (x, k);
+            else
+                return network (x, k);
+        }
+
+    private:
+        float network (float x, const NeuralConditions& k)
         {
             if constexpr (E > 0)
                 follow (x);
@@ -243,7 +329,6 @@ namespace vch
             }
         }
 
-    private:
         // (the three arrays never overlap – __restrict lets the loops vectorise without overlap checks)
         static VCH_MULTIVERSION float step (float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn,
                                             const float* __restrict levels, const NeuralConditions& k)

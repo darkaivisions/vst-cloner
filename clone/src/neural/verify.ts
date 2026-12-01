@@ -21,7 +21,7 @@ export interface NeuralVerifyReport {
   spectralDb?: { mean: number; median: number };
   /** how far the stereo image is off (stereoDeviationDb of the side signal, dB); absent for a mono capture */
   stereoDb?: { mean: number; median: number; /** signed: the clone wider (+) or narrower (−) than the original */ bias: number };
-  /** the clone has a reverb tail (noise): judged by spectralDb, not by the error sample by sample */
+  /** the clone has a reverb tail (noise) or an LFO-moved delay: judged by spectralDb, not by the error sample by sample */
   phaseBlind?: boolean;
   train?: number;
   validate?: number;
@@ -93,7 +93,9 @@ export async function verifyNeuralClone(
     sampleRate,
     blockSize: profile.manifest.capture.blockSize,
     channels,
-    prerollSeconds: 0.1,
+    // an LFO restarts with the plugin: with the capture's pre-roll the clone's is in the same phase as the original's
+    // when the input begins (otherwise a short one saves time)
+    prerollSeconds: model.modulation ? profile.manifest.capture.prerollSeconds : 0.1,
     tailSeconds: profile.manifest.capture.tailSeconds,
     input: "input.wav",
     renders: renders.map((r) => ({
@@ -132,7 +134,8 @@ export async function verifyNeuralClone(
     const validateSpectralDb = mean(rows.filter((r) => r.purpose === "validate").map((r) => r.spectralDb));
     const spectral = rows.map((r) => r.spectralDb);
     const stereo = rows.map((r) => r.stereoDb);
-    const by = model.tail ? (r: (typeof rows)[number]) => r.spectralDb : (r: (typeof rows)[number]) => r.esr;
+    const phaseBlind = !!(model.tail || model.modulation);
+    const by = phaseBlind ? (r: (typeof rows)[number]) => r.spectralDb : (r: (typeof rows)[number]) => r.esr;
     return {
       clone: clonePath,
       renders: rows.length,
@@ -141,7 +144,7 @@ export async function verifyNeuralClone(
       outliers: rows.filter((r) => r.esr >= NEURAL_OUTLIER_ESR).length,
       spectralDb: { mean: mean(spectral)!, median: median(spectral) },
       ...(channels === 2 ? { stereoDb: { mean: mean(stereo)!, median: median(stereo), bias: mean(rows.map((r) => r.stereoBias))! } } : {}),
-      ...(model.tail ? { phaseBlind: true } : {}),
+      ...(phaseBlind ? { phaseBlind: true } : {}),
       ...(train !== undefined ? { train } : {}),
       ...(validate !== undefined ? { validate } : {}),
       ...(validateSpectralDb !== undefined ? { validateSpectralDb } : {}),

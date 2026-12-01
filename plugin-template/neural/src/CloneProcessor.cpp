@@ -58,8 +58,12 @@ void CloneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 
 void CloneProcessor::reset()
 {
-    for (auto& channel : channelState)
-        channel.reset();
+    for (size_t ch = 0; ch < channelState.size(); ++ch)
+    {
+        // (each channel runs its own LFO phase in a modulation path)
+        channelState[ch].channel = (int) ch;
+        channelState[ch].reset();
+    }
     for (auto& adapter : adapters)
         adapter.reset();
     dcIn = {};

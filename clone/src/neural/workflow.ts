@@ -14,7 +14,7 @@ import { esrToDb, verifyNeuralClone, type NeuralVerifyReport } from "./verify.ts
 export const NEURAL_MODEL_FILE = "model/neural.json";
 export const NEURAL_REPORT_FILE = "report.json";
 /** Raised whenever the network or its training changes; older stored models are trained again. */
-export const NEURAL_REVISION = 2;
+export const NEURAL_REVISION = 3;
 
 /** Whether a profile was captured with the neural plan (or already holds a network). */
 export function isNeuralProfile(profile: Profile): boolean {
@@ -49,8 +49,9 @@ export function formatNeuralModel(model: NeuralModel & { trainEsr?: number; vali
   ];
   if (model.tail) lines.push(`Reverb tail: decaying noise per octave band, its level, decay and predelay set by the controls`);
   if (model.echo) lines.push(`Echo: a feedback delay whose time follows the controls (up to ${(model.echo.maxLag / model.sampleRate).toFixed(1)} s)`);
-  if (model.tail && model.trainSpectralDb !== undefined) {
-    // a tail of noise never matches sample by sample: the sound decides
+  if (model.modulation) lines.push(`Modulation: a delay moved by an LFO (chorus, flanger, vibrato) – centre, depth and rate follow the controls`);
+  if ((model.tail || model.modulation) && model.trainSpectralDb !== undefined) {
+    // a tail of noise, or an LFO that cannot be followed sample by sample over a whole render: the sound decides
     lines.push(`Model vs. original (training settings): sound off by ${model.trainSpectralDb.toFixed(2)} dB – ${spectralVerdict(model.trainSpectralDb)}`);
     if (model.validateSpectralDb !== undefined) lines.push(`Prediction of unseen combinations: sound off by ${model.validateSpectralDb.toFixed(2)} dB – ${spectralVerdict(model.validateSpectralDb)}`);
     return lines;
@@ -92,11 +93,12 @@ const stereoLine = (report: NeuralVerifyReport): string[] =>
 
 export function formatNeuralVerify(report: NeuralVerifyReport): string[] {
   if (report.phaseBlind && report.spectralDb) {
-    // a reverb tail is noise: the error sample by sample says nothing, so the sound decides every line
+    // a reverb tail is noise, an LFO drifts against the original's: the error sample by sample says little, so the
+    // sound decides every line
     const lines = [`Clone vs. original (${report.renders} settings): sound off by ${report.spectralDb.median.toFixed(2)} dB in the typical setting – ${neuralReportVerdict(report)}`,
       `  mean ${report.spectralDb.mean.toFixed(2)} dB`];
     if (report.validateSpectralDb !== undefined) lines.push(`  of which unseen combinations: ${report.validateSpectralDb.toFixed(2)} dB`);
-    lines.push(`  error sample by sample (a reverb tail never matches so): typical setting ${percent(report.median)}`);
+    lines.push(`  error sample by sample (a reverb tail or an LFO never matches so): typical setting ${percent(report.median)}`);
     lines.push(...stereoLine(report));
     lines.push("Largest deviations:", ...report.worst.map((w) => `  ${w.label}: ${w.spectralDb !== undefined ? `${w.spectralDb.toFixed(2)} dB` : percent(w.esr)}`));
     return lines;

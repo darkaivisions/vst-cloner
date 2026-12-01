@@ -85,6 +85,8 @@ export async function extractForTraining(profile: Profile, dir: string): Promise
   await writeFile(join(dir, "manifest.json"), JSON.stringify(profile.manifest));
   await writeFile(join(dir, "parameters.json"), JSON.stringify(profile.parameters));
   await writeFile(join(dir, "captures.json"), JSON.stringify(profile.captures));
+  // where the segments lie (the modulation path reads the click train)
+  await writeFile(join(dir, "test-signals.json"), JSON.stringify(profile.testSignals));
   // controls that move in steps: the network sees the middle of the position (see neuralPositions)
   const plan = profile.manifest.capture.plan as { selectedParameters?: number[]; steps?: MeasuredSteps[] } | undefined;
   const selected = new Set(plan?.selectedParameters ?? []);

@@ -483,7 +483,23 @@ vst-cloner/
    - Open: Tal-Filter-2 (its modulation follows a drawn curve stored in the plugin state – flat in the
      initial state, not a parameter), ZamGate in mode open/shut = 1 (needs a gate path), wow/flutter/hiss of gxtape cannot match
      sample by sample
-   - Open: LFO modulation (chorus, flanger, phaser) as a modulated echo path;
+   - Modulation path ✔ (1 Dec) – chorus, flanger: the neural signal ends with a train of clicks (one every 20 ms for
+     1.5 s); the times of their repeats, unwrapped from the first click's, trace the delay per render and channel, a
+     sine or triangle fitted to them gives centre, depth, rate and phase (GxChorus: centre = delay/2, depth =
+     depth·centre, rate = the Freq control to 0.001 Hz, LFO started 0.507 s before the input, right channel π/2 on).
+     Curves over the knobs (echo.py's features plus the log of every control, smooth, only the controls that explain
+     more settings – two at once where one alone explains none: a flanger's centre is depth + width) predict them.
+     The clone adds x(t − d(t)) per channel with a wet level from film(), runs the LFO from its reset, and is
+     verified with the capture's pre-roll (with 0.1 s the LFO was off: 1.71 instead of 0.94 dB). Sample-exact is out
+     of reach for a deep chorus: ±27 ms is off by many samples once the rate is off by 1e-5 Hz (fitted to each whole
+     render 3 %, from the knobs 16 %), so the wet level learns phase-blind and such clones are judged by their
+     spectrum, as reverbs. C++ clone vs. original, typical / mean (unseen) – before: GxChorus 2.23 / 2.29 dB, stereo
+     9.8 dB (the clone 8.7 dB narrower) → 0.94 / 1.29 (1.53) dB, stereo 2.3 dB, as wide as the original;
+     gx_flanger: 2.20 dB unseen without the path → 0.58 / 0.84 (1.05) dB, error 21 → 9.7 %; drowaudio-flanger
+     (triangle): 3.14 dB → 0.85 / 1.57 (1.90) dB. No path (correctly) for gx_phaser, gx_tremolo, gxts9, ZamDelay,
+     MVerb, ZamGate. Not covered: ZynChorus (LFO shape and randomness are controls, delays beyond 18 ms move faster
+     than the clicks can follow), gxtubevibrato (its delay moves in steps every 0.1 s), phasers
+   - Open: phasers (an allpass chain moved by an LFO);
      a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
      differently (one network for both channels now); hard staircase
      non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
