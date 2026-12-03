@@ -134,7 +134,8 @@ export async function verifyNeuralClone(
     const validateSpectralDb = mean(rows.filter((r) => r.purpose === "validate").map((r) => r.spectralDb));
     const spectral = rows.map((r) => r.spectralDb);
     const stereo = rows.map((r) => r.stereoDb);
-    const phaseBlind = !!(model.tail || model.modulation);
+    // (an LFO that runs freely starts anywhere in the clone: only the sound can match)
+    const phaseBlind = !!(model.tail || model.modulation || model.lfo?.free);
     const by = phaseBlind ? (r: (typeof rows)[number]) => r.spectralDb : (r: (typeof rows)[number]) => r.esr;
     return {
       clone: clonePath,

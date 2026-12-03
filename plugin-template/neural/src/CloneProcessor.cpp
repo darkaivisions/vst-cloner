@@ -48,7 +48,7 @@ void CloneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         tailBuilder.stopThread (2000);
         for (size_t ch = 0; ch < tails.size(); ++ch)
         {
-            tails[ch].prepare (sampleRate, clonemodel::trainedSampleRate, (unsigned) ch + 1);
+            tails[ch].prepare (sampleRate, clonemodel::trainedSampleRate, (int) ch);
             tailDelay[ch].assign ((size_t) std::max (1, resample ? adapters[0].latency() : 0), 0.0f);
         }
         tailBuilder.startThread();
@@ -80,13 +80,32 @@ void CloneProcessor::reset()
     initialised = false;
 }
 
+void CloneProcessor::computeConditions()
+{
+    if constexpr (clonemodel::channelCondition)
+    {
+        // the channel is the last condition
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            auto withChannel = knobs;
+            withChannel[(size_t) clonemodel::numKnobs] = (float) ch;
+            vch::computeConditions (withChannel.data(), conditions[(size_t) ch]);
+        }
+    }
+    else
+    {
+        vch::computeConditions (knobs.data(), conditions[0]);
+        conditions[1] = conditions[0];
+    }
+}
+
 void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
 
     // normalised values of the original's controls the network is conditioned on
     std::array<float, (size_t) std::max (vch::C, 1)> target {};
-    for (int c = 0; c < vch::C; ++c)
+    for (int c = 0; c < clonemodel::numKnobs; ++c)
     {
         const int index = clonemodel::conditionParams[c];
         target[(size_t) c] = clonemodel::snapCondition (c, (float) vch::originalValue (clonemodel::params[index], *parameters[(size_t) index]));
@@ -96,11 +115,11 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         // first block after reset: no smoothing (offline renders must match the settings exactly)
         knobs = target;
         computed = target;
-        vch::computeConditions (knobs.data(), conditions);
+        computeConditions();
         // the first block plays the tail of these settings from its first sample (offline renders)
         if constexpr (clonemodel::tailPath)
             for (auto& tail : tails)
-                tail.use (tail.build (vch::tailConditions (conditions.tailRows.data())));
+                tail.use (tail.build (vch::tailConditions (conditions[0].tailRows.data())));
         initialised = true;
     }
 
@@ -112,7 +131,7 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         const int n = std::min (chunkSize, samples - start);
         const float k = (float) (1.0 - std::exp (-n / (smoothingSeconds * currentSampleRate)));
         bool moved = false;
-        for (int c = 0; c < vch::C; ++c)
+        for (int c = 0; c < clonemodel::numKnobs; ++c)
         {
             auto& v = knobs[(size_t) c];
             v += k * (target[(size_t) c] - v);
@@ -122,15 +141,17 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
         if (moved)
         {
             computed = knobs;
-            vch::computeConditions (knobs.data(), conditions);
+            computeConditions();
+            // (the tail follows the first channel's conditions)
             if constexpr (clonemodel::tailPath)
-                tailBuilder.post (vch::tailConditions (conditions.tailRows.data()), tailGeneration);
+                tailBuilder.post (vch::tailConditions (conditions[0].tailRows.data()), tailGeneration);
         }
 
         for (int ch = 0; ch < channels; ++ch)
         {
             auto* data = buffer.getWritePointer (ch) + start;
             auto& state = channelState[(size_t) ch];
+            const auto& conditions = this->conditions[(size_t) ch];
             if constexpr (clonemodel::tailPath)
             {
                 // the tail runs at the host's rate on the input, beside the network
@@ -161,14 +182,18 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
                 for (int i = 0; i < n; ++i)
                     data[i] = state.process (data[i], conditions);
 
-            // DC blocker: the network leaves a small offset where the original is silent
-            float& x1 = dcIn[(size_t) ch];
-            float& y1 = dcOut[(size_t) ch];
-            for (int i = 0; i < n; ++i)
+            // DC blocker: the network leaves a small offset where the original is silent – not with a quantiser: its
+            // output lies on the original's grid, offset included (MaBitcrush rounds down: +0.04 left, −0.08 right)
+            if constexpr (! clonemodel::quantPath)
             {
-                const float y = data[i] - x1 + dcPole * y1;
-                x1 = data[i];
-                data[i] = y1 = y;
+                float& x1 = dcIn[(size_t) ch];
+                float& y1 = dcOut[(size_t) ch];
+                for (int i = 0; i < n; ++i)
+                {
+                    const float y = data[i] - x1 + dcPole * y1;
+                    x1 = data[i];
+                    data[i] = y1 = y;
+                }
             }
         }
         if constexpr (clonemodel::tailPath)

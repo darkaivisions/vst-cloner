@@ -111,7 +111,7 @@ def taps(y, start, length, period, amplitude):
     return np.array(at), np.array(offset), np.array(level), clicks
 
 
-def fit_sine(t, d, rate):
+def fit_sine(t, d, rate, max_rate=None):
     """least squares d ≈ c + s·sin(ωt) + q·cos(ωt) over a grid of rates, refined; (hz, c, depth, phase, rms residual)"""
     def solve(hz):
         omega = 2 * math.pi * hz / rate
@@ -120,7 +120,8 @@ def fit_sine(t, d, rate):
         return float(((A @ co - d) ** 2).mean()), co
 
     best = None
-    for hz in np.exp(np.linspace(math.log(MIN_RATE), math.log(MAX_RATE), 3000)):
+    top = max_rate or MAX_RATE
+    for hz in np.exp(np.linspace(math.log(MIN_RATE), math.log(top), int(3000 * math.log(top / MIN_RATE) / math.log(MAX_RATE / MIN_RATE)))):
         e, co = solve(hz)
         if best is None or e < best[0]:
             best = (e, hz, co)
@@ -484,6 +485,36 @@ def fit_lead(omegas, phases, channels, weights, rate):
     return float(best[1]), best[2]
 
 
+def free_phases(rows, omega, channels, at, rate):
+    """
+    for an LFO that runs freely (its phase not tied to the reset: ZynChorus, ZynPhaser): the phase of every render and
+    channel when its input begins, from the measured ones (rows: (render, channel, {hz, phase})), and one offset per
+    channel. omega: the models' ω per render (radians per sample). A measured phase is moved to the models' rate so
+    that both agree at `at` (the clicks' middle); a channel not measured takes another one's phase and the offset, a
+    render not measured at all the offsets (an LFO that cannot be seen there).
+    Returns (phases (renders, channels), offsets).
+    """
+    measured = {}
+    for i, ch, m in rows:
+        w = 2 * math.pi * m["hz"] / rate
+        measured[(i, ch)] = wrap(m["phase"] + (w - omega[i]) * at)
+    offsets = [0.0] * channels
+    for ch in range(1, channels):
+        z = sum(np.exp(1j * (measured[(i, ch)] - measured[(i, 0)])) for i in range(len(omega)) if (i, ch) in measured and (i, 0) in measured)
+        offsets[ch] = float(np.angle(z)) if abs(z) > 0 else 0.0
+    phases = np.zeros((len(omega), channels))
+    for i in range(len(omega)):
+        known = [ch for ch in range(channels) if (i, ch) in measured]
+        for ch in range(channels):
+            if (i, ch) in measured:
+                phases[i, ch] = measured[(i, ch)]
+            elif known:
+                phases[i, ch] = wrap(measured[(i, known[0])] - offsets[known[0]] + offsets[ch])
+            else:
+                phases[i, ch] = offsets[ch]
+    return phases, offsets
+
+
 def analyse(data, parameters, segments, emit):
     """
     Finds an LFO-moved delay in the renders of a loaded profile. Returns the model (curves for centre, depth and rate,
@@ -568,25 +599,38 @@ def analyse(data, parameters, segments, emit):
     psi = (psi + [0.0] * channels)[:channels]
     predicted_omega = 2 * math.pi * F(cond, "rate") / rate
     phase_error = np.abs([wrap(p - (psi[ch] + w * lead)) for p, ch, w in zip(phases, chans, predicted_omega)])
-    explained &= phase_error < TOL_PHASE
-    count = len({rows[k][0] for k in np.where(explained)[0]})
-    if count < max(MIN_RENDERS, MIN_SHARE * len(train)):
-        emit("info", message=f"no modulation path: the LFO follows the controls in only {count} of {len(train)} training renders")
-        return None
+    tied = explained & (phase_error < TOL_PHASE)
+    count = len({rows[k][0] for k in np.where(tied)[0]})
+    needed = max(MIN_RENDERS, MIN_SHARE * len(train))
+    free = None
+    if count < needed:
+        # an LFO whose rate, centre and depth follow the controls but whose phase does not follow the reset runs
+        # freely: every render gets the phase measured in it, the clone starts anywhere (one cannot hear where)
+        loose = len({rows[k][0] for k in np.where(explained)[0]})
+        if loose < needed:
+            emit("info", message=f"no modulation path: the LFO follows the controls in only {count} of {len(train)} training renders")
+            return None
+        count = loose
+        every_rows = rows + [(i, ch, m) for i, r in enumerate(renders) if r["purpose"] == "validate"
+                             for ch in range(channels) for m in [measure(r["y"][:, ch], clicks_at, rate, shape)] if m is not None]
+        w_every = 2 * math.pi * F(np.stack([r["cond"] for r in renders]), "rate") / rate
+        free, psi = free_phases(every_rows, w_every, channels, clicks_at[0] + clicks_at[1] / 2, rate)
+        lead = 0.0
     fed = feedback_curve(rows, renders, clicks_at, rate, kinds, emit, data.get("names"))
     every = np.stack([r["cond"] for r in renders])
     c_all, d_all, w_all = F(every, "centre"), F(every, "depth"), 2 * math.pi * F(every, "rate") / rate
     g_all = np.clip(evaluate(features(every, kinds, fed[3]), "linear", fed[1]), -MAX_FEEDBACK, MAX_FEEDBACK) if fed else np.zeros(len(renders))
     shortest = 2.0 if fed else 1.0
     longest = 0.0
-    for r, c, d, w, g in zip(renders, c_all, d_all, w_all, g_all):
+    for i, (r, c, d, w, g) in enumerate(zip(renders, c_all, d_all, w_all, g_all)):
         d = max(float(d), 0.0)
         c = max(float(c), d + shortest)
-        r["mod"] = np.array([[c, d, w, psi[ch] + w * lead, g] for ch in range(channels)], dtype=np.float64)
+        r["mod"] = np.array([[c, d, w, free[i, ch] if free is not None else psi[ch] + w * lead, g] for ch in range(channels)], dtype=np.float64)
         r["modShape"] = shape
         longest = max(longest, c + d)
     emit("info", message=(f"modulation path: a {shape} LFO moves a delay of {centre.min() / rate * 1000:.1f} … {centre.max() / rate * 1000:.1f} ms at "
-                          f"{hz.min():.2f} … {hz.max():.2f} Hz follows the controls in {count} of {len(train)} training renders"))
+                          f"{hz.min():.2f} … {hz.max():.2f} Hz follows the controls in {count} of {len(train)} training renders"
+                          + (" – it runs freely (its phase does not follow the reset)" if free is not None else "")))
     return {
         "shape": shape,
         "kinds": kinds,
@@ -600,7 +644,9 @@ def analyse(data, parameters, segments, emit):
         # clone starts it at phases[ch] + ω · afterReset (the capture's pre-roll ran in between)
         "phases": [float(p) for p in psi],
         "lead": lead,
-        "afterReset": lead - data.get("prerollSeconds", 0.5) * rate,
+        # a free LFO: the clone starts it at phases[ch] (only the channels' offsets were measured)
+        "free": free is not None,
+        "afterReset": 0.0 if free is not None else lead - data.get("prerollSeconds", 0.5) * rate,
         "maxDelay": int(math.ceil(1.25 * longest)) + 8,
     }
 

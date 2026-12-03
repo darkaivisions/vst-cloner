@@ -18,6 +18,11 @@ export interface NeuralModel {
   dense: { W: number[][]; b: number[] };
   /** W1: filmHidden × max(1, conditions), W2: (2·hidden + outputs [+ 1 level row]) × filmHidden */
   film: { W1: number[][]; b1: number[]; W2: number[][]; b2: number[] };
+  /**
+   * the channels differed in the capture: the channel (0 left, 1 right) is one more condition after the knobs, and
+   * the clone computes the conditions per channel (models from before: none)
+   */
+  channelCondition?: boolean;
   /** per conditioning input: positions of a control that moves in steps (the network saw their middles), or null */
   positions?: ({ values: number[]; bounds: [number, number][] } | null)[];
   /**
@@ -31,7 +36,8 @@ export interface NeuralModel {
    * rows after the echo path's: gain per band, decay per band, predelay.
    */
   /** amount: a linear factor on the whole tail as the last row (models from before have none) */
-  tail?: { seconds: number; bands: number[]; decayRange: [number, number]; predelayMax: number; onsetSeconds: number; amount?: boolean };
+  /** width: a stereo tail's width as one more row after the amount (reverb.WIDTH_ROWS); models from before have none */
+  tail?: { seconds: number; bands: number[]; decayRange: [number, number]; predelayMax: number; onsetSeconds: number; amount?: boolean; width?: boolean };
   /**
    * Level followers (dsp/neural/envelope.py): LSTM inputs after the sample and the echo, before the knobs – peak
    * followers in dB (instant attack, a fixed fall per sample) and power followers (one-pole), scaled (dB + offset) / scale
@@ -57,9 +63,16 @@ export interface NeuralModel {
     phases: number[];
     lead: number;
     afterReset: number;
+    /** the original's LFO runs freely (its phase does not follow the reset): the clone starts it at phases[ch] */
+    free?: boolean;
     /** the slowest rate measured (Hz): the curve is held there below it (older models: none) */
     lowestHz?: number;
   };
+  /**
+   * Quantiser path (dsp/neural/quantise.py): the output snapped to a grid Δ · (k + offset) – the step Δ follows the
+   * knobs through a curve as the modulation path's, one offset per channel
+   */
+  quantiser?: { kinds: (number[] | null)[]; knots: number; step: ModulationCurve; offsets: number[] };
   modulation?: {
     /** the LFO's shape (models from before triangles: a sine) */
     shape?: "sine" | "triangle";
@@ -251,7 +264,9 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   const params = dynamicsCloneParameters({ tables: model.parameters.map((index) => ({ index })) }, parameters, renders);
   const cloneIndex = new Map(params.map((p, i) => [p.original, i]));
   const H = model.hidden;
-  const C = model.parameters.length;
+  // conditions: the knobs, then the channel where the channels differ
+  const knobCount = model.parameters.length;
+  const C = knobCount + (model.channelCondition ? 1 : 0);
   const gates = 4 * H;
   const W = model.lstm.W;
   // inputs: the sample, the echo (with an echo path), the level followers, the knobs
@@ -272,7 +287,8 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
   const filmRows = model.film.W2.length;
   const echoRows = model.echo ? ECHO_ROWS : 0;
-  const tailRows = model.tail ? 2 * model.tail.bands.length + 1 + (model.tail.amount ? 1 : 0) : 0;
+  if (model.tail?.width && !model.tail.amount) throw new Error("model.json: a tail's width row needs the amount row before it");
+  const tailRows = model.tail ? 2 * model.tail.bands.length + 1 + (model.tail.amount ? 1 : 0) + (model.tail.width ? 1 : 0) : 0;
   const modRows = model.modulation ? 1 : 0;
   const expected = model.echo || model.tail || model.modulation ? [2 * H + model.outputs + 1 + echoRows + tailRows + modRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
   if (!expected.includes(filmRows)) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${expected.join(" or ")}`);
@@ -292,11 +308,14 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     ...parameterLines(params),
     `inline constexpr int hidden = ${H};`,
     `inline constexpr int numConditions = ${C};`,
+    `// the channel (0, 1) is the last condition: the conditions are computed per channel`,
+    `inline constexpr bool channelCondition = ${model.channelCondition ? "true" : "false"};`,
+    `inline constexpr int numKnobs = ${knobCount};`,
     `inline constexpr int filmHidden = ${filmHidden};`,
     `inline constexpr bool filmLevel = ${filmLevel};`,
     `inline constexpr double trainedSampleRate = ${cppNumber(model.sampleRate)};`,
     `// clone parameter of each network input: ${model.names.join(", ").replace(/[\r\n]/g, " ")}`,
-    `inline constexpr int conditionParams[${Math.max(1, C)}] = { ${C ? model.parameters.map((i) => cloneIndex.get(i) ?? 0).join(", ") : "0"} };`,
+    `inline constexpr int conditionParams[${Math.max(1, knobCount)}] = { ${knobCount ? model.parameters.map((i) => cloneIndex.get(i) ?? 0).join(", ") : "0"} };`,
     `inline const float lstmWx[${gates}] = { ${floats(W[0]!)} };`,
     `inline constexpr bool echoPath = ${model.echo ? "true" : "false"};`,
     `inline const float lstmWe[${gates}] = { ${model.echo ? floats(W[1]!) : floats(new Array(gates).fill(0))} };`,
@@ -322,6 +341,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr bool tailPath = ${model.tail ? "true" : "false"};`,
     `inline constexpr int tailRowCount = ${tailRows};`,
     `inline constexpr bool tailAmount = ${model.tail?.amount ? "true" : "false"};`,
+    `inline constexpr bool tailWidth = ${model.tail?.width ? "true" : "false"};`,
     `inline constexpr int tailBandCount = ${model.tail?.bands.length ?? 1};`,
     `inline constexpr double tailBandCentres[${model.tail?.bands.length ?? 1}] = { ${(model.tail?.bands ?? [1000]).map(cppNumber).join(", ")} };`,
     `inline constexpr double tailSeconds = ${cppNumber(model.tail?.seconds ?? 0)};`,
@@ -350,6 +370,12 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     ...(lfo
       ? ["// LFO path: the LFO's rate (Hz) at the trained rate (dsp/neural/lfo.py)", ...modulationCurveLines("lfoRate", lfo.rate, lfo.kinds, lfo.knots)]
       : ["inline float lfoRate (const float*) { return 0.0f; }"]),
+    `inline constexpr bool quantPath = ${model.quantiser ? "true" : "false"};`,
+    `inline constexpr int quantOffsetCount = ${Math.max(1, model.quantiser?.offsets.length ?? 0)};`,
+    `inline constexpr float quantOffsets[${Math.max(1, model.quantiser?.offsets.length ?? 0)}] = { ${(model.quantiser?.offsets.length ? model.quantiser.offsets : [0]).map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,
+    ...(model.quantiser
+      ? ["// quantiser path: the grid's step at the knobs (dsp/neural/quantise.py)", ...modulationCurveLines("quantStep", model.quantiser.step, model.quantiser.kinds, model.quantiser.knots)]
+      : ["inline float quantStep (const float*) { return 1.0f; }"]),
     "} // namespace clonemodel",
     "",
   ];

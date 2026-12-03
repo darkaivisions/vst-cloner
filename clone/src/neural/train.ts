@@ -111,7 +111,9 @@ export async function trainNeural(profile: Profile, options: NeuralTrainOptions)
   try {
     await extractForTraining(profile, join(work, "data"));
     const minutes = options.minutes ?? 20;
-    const args = [TRAIN_SCRIPT, "--data", join(work, "data"), "--out", join(work, "out"), "--minutes", String(minutes), "--hidden", String(options.hidden ?? 64)];
+    // VCH_NEURAL_ARGS: more of train.py's options for experiments (e.g. "--width 0" for a baseline)
+    const extra = (process.env.VCH_NEURAL_ARGS ?? "").split(/\s+/).filter(Boolean);
+    const args = [TRAIN_SCRIPT, "--data", join(work, "data"), "--out", join(work, "out"), "--minutes", String(minutes), "--hidden", String(options.hidden ?? 64), ...extra];
     const result = await new Promise<NeuralTrainResult & { modelPath: string }>((resolve, reject) => {
       const child = spawn(python, args, { stdio: ["ignore", "pipe", "pipe"] });
       const onAbort = () => child.kill();

@@ -75,6 +75,8 @@ namespace vch
         double modOmega = 0.0;
         // LFO path: the LFO's step (radians per sample)
         double lfoOmega = 0.0;
+        // quantiser path: the grid's step
+        float quantStep = 1.0f;
     };
 
     /** smallest power of two that holds the longest modulated delay and the interpolation taps */
@@ -204,6 +206,8 @@ namespace vch
             // the curve is only measured down to the slowest LFO the clicks showed: it does not go below it
             out.lfoOmega = 2.0 * 3.14159265358979323846 * std::max ((double) lfoRate (knobs), lfoLowestHz) / trainedSampleRate;
         }
+        if constexpr (quantPath)
+            out.quantStep = std::max (quantStep (knobs), 1.0e-6f);
     }
 
     /** State of one channel. */
@@ -341,10 +345,18 @@ namespace vch
 
         float process (float x, const NeuralConditions& k)
         {
+            float y;
             if constexpr (clonemodel::modPath)
-                return network (x, k) + modulated (x, k);
+                y = network (x, k) + modulated (x, k);
             else
-                return network (x, k);
+                y = network (x, k);
+            if constexpr (clonemodel::quantPath)
+            {
+                // snapped to the original's grid Δ · (k + offset) (halves to even, as torch.round)
+                const float offset = clonemodel::quantOffsets[std::min (channel, clonemodel::quantOffsetCount - 1)];
+                y = k.quantStep * (std::nearbyint (y / k.quantStep - offset) + offset);
+            }
+            return y;
         }
 
     private:

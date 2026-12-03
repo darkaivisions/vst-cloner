@@ -107,7 +107,7 @@ nothing, the LLM will decide later (milestone 7).
 | Delay / echo | impulse with long silence, noise burst | delay line with feedback, low-/high-pass in the loop and in the wet path | first version |
 | Reverb | impulse and decay | FDN behind a pre-delay; level and decay time in three bands | first version |
 | Modulation (chorus, flanger, phaser, tremolo) | long sweeps, LFO detection | – | open (6b) |
-| everything else | universal plan: all controls at random, noise/sweeps/level steps/burst/impulse | path B: conditioned LSTM (FiLM), trained on the GPU | ✔ first version – GxBoss DS1 3.8 % error on unseen combinations, MaBitcrush 10 % |
+| everything else | universal plan: all controls at random, noise/sweeps/level steps/burst/impulse | path B: conditioned LSTM (FiLM), trained on the GPU | ✔ first version – GxBoss DS1 3.8 % error on unseen combinations, MaBitcrush 10 % → 1.6 % (quantiser path) |
 
 - **Parameter grid:** single-parameter sweeps + random combinations as a cross-check; per control a table
   onto the model values (PCHIP), interactions (e.g. automatic make-up) as terms of their own.
@@ -527,15 +527,35 @@ vst-cloner/
      LFO in 150 of 151 renders (was 128), rates as the plugin shows them (0.625 for 0.6246 Hz), mean 3.95 → 2.11 %,
      unseen 3.22 → 2.70 %, none off by half (worst 13.6 %). Others: drowaudio-flanger 0.81 → 0.67 dB unseen,
      gx_flanger 0.90 → 0.90, GxChorus 1.54 → 1.53; ZamDelay's echo still found. Looked for only without a modulation path; no path
-     (correctly) for gxts9, ZamDelay, MVerb, ZamGate, gxtubevibrato. Not covered: ZynPhaser (rate follows the knobs
-     in 137 of 197 renders, but its LFO's phase is not tied to the reset – 18 renders line up; as ZynChorus),
-     gx_tremolo (its Reset control restarts the LFO on every click, rates above 25 Hz alias at the clicks' 50 Hz:
-     49 of 251 renders measured)
-   - Open:
-     a tail whose width follows the controls (MVerb's ranges from correlated to anti-correlated by setting); stereo effects that treat the channels
-     differently (one network for both channels now); hard staircase
-     non-linearities (bitcrusher at few bits); AVX for a lower CPU load; editor reconstruction is shared with
-     the class clones
+     (correctly) for gxts9, ZamDelay, MVerb, ZamGate, gxtubevibrato. Free LFOs ✔ (3 Dec): an LFO whose rate
+     follows the controls but whose phase does not follow the reset runs freely – every render (validation too)
+     gets the phase measured in it, moved to the curve's rate at the clicks' middle; the clone starts at the channels'
+     offsets and is judged phase-blind. Both paths (modulation.free_phases). gx_tremolo: its LFO now also read off
+     the level over the noise segments (2.7 ms windows, up to 150 Hz, relative to each segment's mean and at least a
+     period per segment – else MaBitcrush's level-dependent gain looked like a 0.2 Hz LFO); its Reset control
+     restarts the LFO with every host block (93.75 Hz = 48000/512), not followable. Network vs. original, training /
+     unseen: gx_tremolo 1.15 / 0.67 → 0.73 / 0.24 % (clone 0.39 dB, as without); ZynPhaser 15.2 / 18.2 → 16.1 /
+     18.5 % (its LFO in 186 of 651 renders, and a Randomness control – no gain); no LFO for balance, MaBitcrush,
+     MVerb. ZynChorus still has no modulation path (99 / 79 of 501 renders: its feedback and L/R cross let the
+     strongest repeat jump between echoes)
+   - Channels ✔ (3 Dec): where the channels differ (side above −30 dB of the mid in a tenth of the renders, no tail)
+     the network hears which channel it computes – every render trained as one per channel, the channel one more
+     condition after the knobs; the clone computes the conditions per channel. The survey's "sets the channels
+     against each other" no longer leaves a control out. PingPongPan (LFO path, channels π apart): mean 1.47 %,
+     unseen 1.05 %, stereo image 1.1 dB. Not solved: x42 balance – per-channel delays up to 2000 samples (no echo path
+     per channel) and, without them, signs that hang on channel × invert × assignment: the FiLM net averages them to
+     silence (median error 0.91 with or without)
+   - Tail width ✔ (3 Dec): a stereo tail's noise is cos φ · n₀ ± sin φ · n₁ per channel, φ one more film row
+     (π/4: as before), learnt from the phase-blind loss on L − R. MVerb (6 min): sound 3.02 → 2.97 dB, unseen 3.27 →
+     3.10, stereo image 4.49 → 4.36 dB – most of its stereo error lies elsewhere
+   - Quantiser ✔ (3 Dec): an output on a grid Δ · (k + o) (few levels, spacings whole multiples of the smallest) –
+     Δ a curve over the knobs, o one per channel; the output snapped to it straight through in training and in the
+     clone, which then skips its DC blocker (MaBitcrush rounds down: +0.04 left, −0.08 right). MaBitcrush (now with
+     its control – it was left out as setting the channels against each other): network 14.9 / 11.5 → 0.35 / 1.63 %,
+     clone mean 0.60 %, unseen 1.63 %, typical 0.09 %
+   - Open: balance's per-channel delays (an echo path per channel) and sign combinations; ZynChorus; AVX on Windows
+     (MSVC has no target_clones – needs a second translation unit and a dispatcher, untested here); editor
+     reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
 8. **yabridge check** ✔ – selecting a Windows plugin runs a second of audio through it via yabridge and says
    whether the original already works (first finding: Pro-Q 3 is silent since Wine 11.22)

@@ -30,6 +30,11 @@ BANDS = len(BAND_CENTRES)
 # log scale reach only at −∞ – a smooth FiLM net left them 8 dB down and the tail at −36 dBFS there. A linear factor
 # goes to zero as easily as the network's dry row.
 ROWS = 2 * BANDS + 2
+# a stereo tail has one more row, its width: each channel's noise is cos φ · n₀ ± sin φ · n₁ (+ left, − right) with
+# φ = π/4 · (1 + tanh(row)) – 0 the same tail in both channels, π/4 two unrelated ones (the tail before this row),
+# π/2 one tail in opposite polarity (MVerb ranges from correlated to anti-correlated by setting). It learns from the
+# phase-blind loss on the difference of the channels.
+WIDTH_ROWS = 1
 # the tail's onset rises over about this long (seconds) – no click at the predelay
 ONSET_SECONDS = 0.0005
 # decay time per band (e-folding, seconds) and predelay are kept within these
@@ -111,6 +116,25 @@ def controls(rows):
     decay = torch.exp(lo + (hi - lo) * torch.sigmoid(rows[:, BANDS:2 * BANDS]))
     predelay = PREDELAY_MAX * torch.sigmoid(rows[:, 2 * BANDS])
     return rows[:, :BANDS], decay, predelay, rows[:, 2 * BANDS + 1]
+
+
+def width(rows):
+    """φ per example from film() rows with a width row (B, ROWS + 1)"""
+    return math.pi / 4 * (1 + torch.tanh(rows[:, ROWS]))
+
+
+def channel_noise(rows, noise, channels):
+    """
+    the noise of each example's channel (B, BANDS, length): noise (channels, BANDS, length) from band_noise, channels
+    (B,) – with a width row the mix of the first two noises for that channel (cos φ · n₀ ± sin φ · n₁), else the
+    channel's own
+    """
+    channels = torch.as_tensor(channels, device=noise.device)
+    if rows.shape[1] <= ROWS or noise.shape[0] < 2:
+        return noise[channels]
+    phi = width(rows)
+    sign = 1.0 - 2.0 * (channels % 2).float()
+    return torch.cos(phi)[:, None, None] * noise[0][None] + (sign * torch.sin(phi))[:, None, None] * noise[1][None]
 
 
 def impulse(rows, noise, rate):

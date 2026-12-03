@@ -24,11 +24,19 @@ import modulation as modpath
 # samples of every click's answer the features read (2 ms: a phaser's notches ring for about that long)
 ANSWER = 96
 # features of an answer: lag-1 correlation (where its notches stand), log energy of its ringing, log level of the click
-# itself (a tremolo's gain: nothing rings after the click)
-FEATURES = ("lag1", "energy", "click")
+# itself (a tremolo's gain: nothing rings after the click); and the gain over the noise at the start of the signal in
+# short windows ("level": a tremolo faster than the clicks can sample, or one that restarts on every click)
+FEATURES = ("lag1", "energy", "click", "level")
+# the level's windows (samples: 2.7 ms at 48 kHz) and the fastest LFO it looks for
+LEVEL_WINDOW = 128
+LEVEL_MAX_RATE = 150.0
+# … and at least this many periods per noise segment: the gain is taken relative to its mean over each segment (the
+# segments differ in level, and a level-dependent gain – MaBitcrush's – otherwise steps like a slow sine); slower LFOs
+# are the clicks' features'
+LEVEL_MIN_PERIODS = 1.0
 # the sine must explain this share of the feature's variance over the clicks, which must move at all
 MIN_EXPLAINED = 0.8
-MIN_SPREAD = {"lag1": 0.01, "energy": 0.05, "click": 0.05}
+MIN_SPREAD = {"lag1": 0.01, "energy": 0.05, "click": 0.05, "level": 0.02}
 # rate (Hz) and phase (rad) the models must give a render to explain it
 TOL_RATE_HZ, TOL_RATE = 0.01, 0.005
 # an LFO the clicks hold for less than this many periods is measured only roughly (gx_phaser at 0.6 Hz: ±20 %):
@@ -59,6 +67,47 @@ def answers(y, clicks_at, rate):
     count = int(length // period)
     clicks = [start + k * period for k in range(count) if start + k * period + ANSWER + 1 <= y.shape[0]]
     return np.array(clicks, dtype=np.float64), np.stack([y[c:c + 1 + ANSWER].astype(np.float64) for c in clicks])
+
+
+def noise_spans(segments):
+    """(start, length) of the noise segments of the test signal"""
+    return [(s["start"], s["length"]) for s in segments or [] if s.get("kind") == "noise"]
+
+
+def measure_level(y, x, spans, rate):
+    """the LFO in one channel's gain over the noise (log of output over input level in short windows), or None"""
+    W = LEVEL_WINDOW
+    t, f = [], []
+    for start, length in spans:
+        # (a window apart from the segment's edges: the level changes there)
+        ts, fs = [], []
+        for s in range(start + W, start + length - 2 * W, W):
+            ex = float((x[s:s + W].astype(np.float64) ** 2).mean())
+            ey = float((y[s:s + W].astype(np.float64) ** 2).mean())
+            if ex < 1e-10:
+                continue
+            ts.append(s + W / 2)
+            fs.append(0.5 * math.log((ey + 1e-14) / ex))
+        if fs:
+            t += ts
+            f += list(np.array(fs) - np.mean(fs))
+    if len(t) < modpath.MIN_TAPS or not spans:
+        return None
+    t, f = np.array(t), np.array(f)
+    if np.std(f) < MIN_SPREAD["level"]:
+        return None
+    hz, _, _, phase, residual = modpath.fit_sine(t, f, rate, LEVEL_MAX_RATE)
+    explained = 1.0 - residual ** 2 / float(np.var(f))
+    if explained < MIN_EXPLAINED or hz < LEVEL_MIN_PERIODS * rate / min(length for _, length in spans):
+        return None
+    return {"hz": hz, "phase": phase, "explained": explained}
+
+
+def measure_render(r, ch, clicks_at, segments, rate, name):
+    """the LFO in one render's channel by one feature (the clicks' answers, or the level over the noise)"""
+    if name == "level":
+        return measure_level(r["y"][:, ch], r["x"], noise_spans(segments), rate)
+    return measure(r["y"][:, ch], clicks_at, rate, name)
 
 
 def measure(y, clicks_at, rate, name):
@@ -93,7 +142,7 @@ def analyse(data, parameters, segments, emit):
         rows = []
         for i in train:
             for ch in range(channels):
-                m = measure(renders[i]["y"][:, ch], clicks_at, rate, name)
+                m = measure_render(renders[i], ch, clicks_at, segments, rate, name)
                 if m is not None:
                     rows.append((i, ch, m))
         if best is None or len({i for i, _, _ in rows}) > len({i for i, _, _ in best[1]}):
@@ -124,16 +173,28 @@ def analyse(data, parameters, segments, emit):
     psi = (psi + [0.0] * channels)[:channels]
     predicted = 2 * math.pi * F(cond) / rate
     error = np.abs([modpath.wrap(p - (psi[ch] + w * lead)) for p, ch, w in zip(phases, chans, predicted)])
-    explained &= error < TOL_PHASE
-    count = len({rows[k][0] for k in np.where(explained)[0]})
-    if count < max(MIN_RENDERS, MIN_SHARE * len(train)):
-        emit("info", message=f"no LFO path: the LFO follows the controls in only {count} of {len(train)} training renders")
-        return None
+    tied = explained & (error < TOL_PHASE)
+    count = len({rows[k][0] for k in np.where(tied)[0]})
+    needed = max(MIN_RENDERS, MIN_SHARE * len(train))
     w_all = 2 * math.pi * F(np.stack([r["cond"] for r in renders])) / rate
-    for r, w in zip(renders, w_all):
-        r["lfo"] = np.array([[w, psi[ch] + w * lead] for ch in range(channels)], dtype=np.float64)
-    emit("info", message=(f"LFO path: an LFO of {hz.min():.2f} … {hz.max():.2f} Hz ({ {'lag1': 'notches', 'energy': 'ringing', 'click': 'gain'}[name] }) "
-                          f"follows the controls in {count} of {len(train)} training renders"))
+    free = None
+    if count < needed:
+        # the rate follows the controls but the phase not the reset (ZynPhaser): a free LFO, every render with the
+        # phase measured in it, the clone starts anywhere
+        loose = len({rows[k][0] for k in np.where(explained)[0]})
+        if loose < needed:
+            emit("info", message=f"no LFO path: the LFO follows the controls in only {count} of {len(train)} training renders")
+            return None
+        count = loose
+        every_rows = rows + [(i, ch, m) for i, r in enumerate(renders) if r["purpose"] == "validate"
+                             for ch in range(channels) for m in [measure_render(r, ch, clicks_at, segments, rate, name)] if m is not None]
+        free, psi = modpath.free_phases(every_rows, w_all, channels, clicks_at[0] + clicks_at[1] / 2, rate)
+        lead = 0.0
+    for i, (r, w) in enumerate(zip(renders, w_all)):
+        r["lfo"] = np.array([[w, free[i, ch] if free is not None else psi[ch] + w * lead] for ch in range(channels)], dtype=np.float64)
+    emit("info", message=(f"LFO path: an LFO of {hz.min():.2f} … {hz.max():.2f} Hz ({ {'lag1': 'notches', 'energy': 'ringing', 'click': 'gain', 'level': 'level over the noise'}[name] }) "
+                          f"follows the controls in {count} of {len(train)} training renders"
+                          + (" – it runs freely (its phase does not follow the reset)" if free is not None else "")))
     return {
         "feature": name,
         "inputs": INPUTS,
@@ -145,7 +206,9 @@ def analyse(data, parameters, segments, emit):
         # afterReset (the capture's pre-roll ran in between)
         "phases": [float(p) for p in psi],
         "lead": lead,
-        "afterReset": lead - data.get("prerollSeconds", 0.5) * rate,
+        # a free LFO: the clone starts it at phases[ch] (only the channels' offsets were measured)
+        "free": free is not None,
+        "afterReset": 0.0 if free is not None else lead - data.get("prerollSeconds", 0.5) * rate,
     }
 
 

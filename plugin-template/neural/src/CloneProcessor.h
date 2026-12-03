@@ -72,7 +72,9 @@ private:
 
     std::array<float, (size_t) std::max (vch::C, 1)> knobs {};     // current (smoothed) values
     std::array<float, (size_t) std::max (vch::C, 1)> computed {};  // values the conditions belong to
-    vch::NeuralConditions conditions;
+    /** per channel: the same unless the network hears which channel it computes (clonemodel::channelCondition) */
+    std::array<vch::NeuralConditions, 2> conditions;
+    void computeConditions();
     std::array<vch::NeuralChannel, 2> channelState {};
     /** the host runs at another rate than the network was trained at: the network computes at its own rate */
     bool resample = false;

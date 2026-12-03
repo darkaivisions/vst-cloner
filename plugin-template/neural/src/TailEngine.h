@@ -33,6 +33,8 @@ namespace vch
         float predelay = 0.0f;
         /** linear factor on the whole tail (1 for models from before the amount row) */
         float amount = 1.0f;
+        /** a stereo tail's width φ: each channel's noise is cos φ · n₀ ± sin φ · n₁ (π/4: unrelated, as before the row) */
+        float width = 0.78539816f;
     };
 
     inline TailConditions tailConditions (const float* rows)
@@ -49,6 +51,8 @@ namespace vch
         out.predelay = tailPredelayMax * sigmoid (rows[2 * tailBands]);
         if constexpr (tailAmount)
             out.amount = rows[2 * tailBands + 1];
+        if constexpr (tailWidth)
+            out.width = 0.78539816f * (1.0f + std::tanh (rows[2 * tailBands + 2]));
         return out;
     }
 
@@ -121,12 +125,20 @@ namespace vch
             std::vector<float> spectra; // (partitions − 1) × 2·(2·partition)
         };
 
-        void prepare (double hostRate, double trainedRate, unsigned seed)
+        /** channel: 0 left, 1 right – its own noise, or with a width row the shared pair mixed for this channel */
+        void prepare (double hostRate, double trainedRate, int channel)
         {
             rate = hostRate;
             length = (int) std::ceil (clonemodel::tailSeconds * hostRate);
             partitions = (length + partition - 1) / partition;
-            noise = bandNoise (hostRate, length, seed);
+            if constexpr (clonemodel::tailWidth)
+            {
+                noise = bandNoise (hostRate, length, 1u);
+                sideNoise = bandNoise (hostRate, length, 2u);
+                sign = channel % 2 == 0 ? 1.0f : -1.0f;
+            }
+            else
+                noise = bandNoise (hostRate, length, (unsigned) channel + 1u);
             energyScale = (float) std::sqrt (trainedRate / hostRate);
             fdl.assign ((size_t) (partitions - 1) * (size_t) (4 * partition), 0.0f);
             current = std::make_unique<Impulse>();
@@ -160,9 +172,19 @@ namespace vch
             std::vector<float> h ((size_t) partitions * partition, 0.0f);
             const int start = std::min (length, (int) std::ceil (k.predelay * rate));
             const float onset = (float) (clonemodel::tailOnsetSeconds * rate);
+            // with a width: this channel's mix of the two noises
+            std::vector<float> mixed;
+            if constexpr (clonemodel::tailWidth)
+            {
+                const float c = std::cos (k.width), s = sign * std::sin (k.width);
+                mixed.resize (noise.size());
+                for (size_t i = 0; i < noise.size(); ++i)
+                    mixed[i] = c * noise[i] + s * sideNoise[i];
+            }
+            const std::vector<float>& source = clonemodel::tailWidth ? mixed : noise;
             for (int b = 0; b < tailBands; ++b)
             {
-                const float* n = noise.data() + (size_t) b * (size_t) length;
+                const float* n = source.data() + (size_t) b * (size_t) length;
                 double level = std::exp ((double) k.gain[(size_t) b]) * energyScale * k.amount;
                 // the envelope starts at the predelay (between samples: the fraction decays first)
                 const double factor = std::exp (-1.0 / ((double) k.decay[(size_t) b] * rate));
@@ -266,7 +288,8 @@ namespace vch
         double rate = 48000.0;
         int length = 0, partitions = 1;
         float energyScale = 1.0f;
-        std::vector<float> noise;
+        std::vector<float> noise, sideNoise;
+        float sign = 1.0f;
         std::vector<float> fdl;
         juce::dsp::FFT fft { fftOrder };
         std::array<float, 4 * partition> accumulator {};

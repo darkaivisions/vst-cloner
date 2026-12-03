@@ -77,14 +77,15 @@ test("universal plan: a plugin with more controls than the network follows keeps
   assert.equal(chosen.length, MAX_NEURAL_CONTROLS);
   assert.ok(chosen.every((i) => i >= 6));
   assert.ok(chosen.includes(n - 1));
-  // a phase switch for one channel: the channels against each other, left out however much it changes
+  // a phase switch for one channel: the channels against each other – marked, and followed (the network hears which
+  // channel it computes)
   const right = survey.renders.map((values) => {
     const set = values[0];
     return set?.index === n - 1 && set.value === 1 ? base.map((x) => -x) : base;
   });
   const split = survey.effects!(outputs, right);
   assert.deepEqual(split.filter((e) => e.opposed).map((e) => e.index), [n - 1]);
-  assert.ok(!neuralControls(many, { ...DEFAULT_PLAN, effects: split }).some((p) => p.index === n - 1));
+  assert.ok(neuralControls(many, { ...DEFAULT_PLAN, effects: split }).some((p) => p.index === n - 1));
   // without a survey: the first ones
   assert.deepEqual(neuralControls(many).map((p) => p.index), Array.from({ length: MAX_NEURAL_CONTROLS }, (_, i) => i));
 });
@@ -216,6 +217,12 @@ test("universal clone with a tail path: newer models carry a linear amount on th
   assert.match(amount, /tailAmount = true;/);
   // the row count must match
   assert.throws(() => generateNeuralHeader({ ...model, tail: { ...model.tail!, amount: true } }, parameters, "Test"), /FiLM output/);
+  // a stereo tail's width: one more row after the amount
+  assert.match(amount, /tailWidth = false;/);
+  const wide = generateNeuralHeader({ ...model, film: { ...model.film, W2: [...rows, [0]], b2: new Array(filmRows + 2).fill(0) }, tail: { ...model.tail!, amount: true, width: true } }, parameters, "Test").header;
+  assert.match(wide, /tailRowCount = 23;/);
+  assert.match(wide, /tailWidth = true;/);
+  assert.throws(() => generateNeuralHeader({ ...model, tail: { ...model.tail!, width: true } }, parameters, "Test"), /width row needs the amount row/);
 });
 
 test("universal clone with a modulation path: LFO curves over the knobs, a wet row after all others", () => {
@@ -305,6 +312,54 @@ test("universal clone with an LFO path: sin and cos of its phase as LSTM inputs 
   assert.match(plain, /lfoInputs = 0;/);
   assert.match(plain, /lfoLowestHz = 0\.0;/);
   assert.match(plain, /inline float lfoRate \(const float\*\) \{ return 0\.0f; \}/);
+});
+
+test("universal clone whose channels differ: the channel is one more condition after the knobs", () => {
+  const H = 2;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [1], names: ["Balance"], hidden: H, inputs: 3, outputs: 1, channelCondition: true,
+    // x, the knob, the channel
+    lstm: { W: [row(1), row(2), row(9)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1, 4]], b1: [0], W2: Array.from({ length: 2 * H + 1 + 1 }, () => [0]), b2: new Array(2 * H + 1 + 1).fill(0) },
+  };
+  const parameters = [parameter(1, "Balance")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /numConditions = 2;/);
+  assert.match(header, /numKnobs = 1;/);
+  assert.match(header, /channelCondition = true;/);
+  // only the knob maps to a clone parameter; the channel's weights follow the knob's
+  assert.match(header, /conditionParams\[1\] = \{ 0 \}/);
+  assert.match(header, /lstmWc\[16\] = \{ 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 9\.0/);
+  assert.throws(() => generateNeuralHeader({ ...model, channelCondition: false }, parameters, "Test"), /LSTM input weights are 3×8, expected 2×8/);
+  const plain = generateNeuralHeader({ ...model, channelCondition: undefined, inputs: 2, lstm: { ...model.lstm, W: [row(1), row(2)] }, film: { ...model.film, W1: [[1]] } }, parameters, "Test").header;
+  assert.match(plain, /channelCondition = false;/);
+  assert.match(plain, /numConditions = 1;/);
+});
+
+test("universal clone with a quantiser path: the grid's step a curve over the knobs, an offset per channel", () => {
+  const H = 2;
+  const knots = 24;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const step = new Array(1 + (knots - 1) + 1).fill(0);
+  step[0] = -2.5;
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [0], names: ["resolution"], hidden: H, inputs: 2, outputs: 1,
+    lstm: { W: [row(1), row(2)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1]], b1: [0], W2: Array.from({ length: 2 * H + 1 + 1 }, () => [0]), b2: new Array(2 * H + 1 + 1).fill(0) },
+    quantiser: { kinds: [null], knots, step: { scale: "log", weights: step }, offsets: [0, 0.5] },
+  };
+  const parameters = [parameter(0, "resolution")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /quantPath = true;/);
+  assert.match(header, /quantOffsets\[2\] = \{ 0\.0f, 0\.5f \}/);
+  assert.match(header, /inline float quantStep \(const float\* knobs\)\n\{\n    float sum = -2\.5f;/);
+  assert.throws(() => generateNeuralHeader({ ...model, quantiser: { ...model.quantiser!, step: { scale: "log", weights: [1] } } }, parameters, "Test"), /quantStep has 1 weights/);
+  const plain = generateNeuralHeader({ ...model, quantiser: undefined }, parameters, "Test").header;
+  assert.match(plain, /quantPath = false;/);
+  assert.match(plain, /inline float quantStep \(const float\*\) \{ return 1\.0f; \}/);
 });
 
 test("the universal test signal ends with a train of clicks that traces an LFO", () => {

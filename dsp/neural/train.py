@@ -30,6 +30,7 @@ import echo as echopath
 import envelope as levels
 import modulation as modpath
 import lfo as lfopath
+import quantise as quantpath
 import reverb as tailpath
 
 
@@ -136,6 +137,54 @@ ECHO_WINDOWS_PER_RENDER = 4
 MOD_WET_START = 0.3
 
 
+# the channels differ by more than this (side over mid power) in this share of the training renders: the network
+# hears which channel it computes (x42 balance: gain, polarity and delay per channel; a ping-pong panner)
+CHANNEL_SIDE, CHANNEL_SHARE = 1e-3, 0.1
+
+
+def channels_differ(renders):
+    """whether the channels of the training renders differ (beyond the stored-mono ones)"""
+    if renders[0]["y"].shape[1] < 2:
+        return False
+    differ = 0
+    for r in renders:
+        left, right = r["y"][:, 0].astype(np.float64), r["y"][:, 1].astype(np.float64)
+        side, mid = float(((left - right) ** 2).mean()), float(((left + right) ** 2).mean())
+        differ += side > CHANNEL_SIDE * max(mid, 1e-12)
+    return differ >= CHANNEL_SHARE * len(renders)
+
+
+def split_channels(renders, channels):
+    """
+    every render as one mono render per channel, the channel (0, 1, …) as one more condition after the knobs; its
+    LFO, modulation and the tail's noise stay those of the channel
+    """
+    out = []
+    for r in renders:
+        for ch in range(channels):
+            s = dict(r)
+            s["y"] = np.ascontiguousarray(r["y"][:, ch:ch + 1])
+            s["cond"] = np.concatenate([r["cond"], np.array([ch], dtype=np.float32)])
+            for key in ("mod", "lfo", "quant"):
+                if key in r:
+                    s[key] = r[key][ch:ch + 1]
+            s["noiseChannel"] = ch
+            emphasised = s["y"][1:, 0] - 0.85 * s["y"][:-1, 0]
+            s["power"] = max(float((emphasised ** 2).mean()), SILENCE_POWER)
+            out.append(s)
+    return out
+
+
+def merge_channels(results):
+    """evaluate()'s results of the split renders back to one per render (the mean over its channels)"""
+    merged = {}
+    for r in results:
+        m = merged.setdefault(r["id"], {"id": r["id"], "label": r["label"], "esr": [], "spectralDb": []})
+        m["esr"].append(r["esr"])
+        m["spectralDb"].append(r["spectralDb"])
+    return [{**m, "esr": float(np.mean(m["esr"])), "spectralDb": float(np.mean(m["spectralDb"]))} for m in merged.values()]
+
+
 class Model(torch.nn.Module):
     """
     y(t) = exp(level) · (dense(gamma ⊙ h(t) + beta) + dry ⊙ x(t)),  h = LSTM([x(t), knobs])
@@ -146,8 +195,13 @@ class Model(torch.nn.Module):
     The knobs only change when a control moves, so the plugin computes film() per block, not per sample.
     """
 
-    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False, envelope=False, mod=False, lfo=0):
+    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False, envelope=False, mod=False, lfo=0, tail_width=False):
         super().__init__()
+        # a quantiser path (quantise.py): the output snapped to the plugin's grid (set after construction)
+        self.quant = False
+        # a stereo tail: one more row after the tail's, its width (reverb.WIDTH_ROWS)
+        self.tail_width = bool(tail and tail_width)
+        self.tail_count = (tailpath.ROWS + (tailpath.WIDTH_ROWS if self.tail_width else 0)) if tail else 0
         # with an LFO path (lfo.py) the LSTM also hears sin θ and cos θ of the LFO's phase, after the level followers
         self.lfo = lfo
         # with a modulation path (modulation.py) m(t), the input through the LFO-moved delay, is added to the output
@@ -164,7 +218,7 @@ class Model(torch.nn.Module):
         self.tail = tail
         self.lstm = torch.nn.LSTM(1 + int(echo) + (levels.FEATURES if envelope else 0) + lfo + conditions, hidden, batch_first=True)
         self.film1 = torch.nn.Linear(max(1, conditions), film_hidden)
-        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0) + (tailpath.ROWS if tail else 0) + int(mod))
+        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0) + self.tail_count + int(mod))
         self.dense = torch.nn.Linear(hidden, outputs)
         self.hidden = hidden
         self.outputs = outputs
@@ -194,7 +248,7 @@ class Model(torch.nn.Module):
         return 2 * self.hidden + self.outputs + 1 + (ECHO_ROWS if self.echo else 0)
 
     def mod_row(self):
-        return self.tail_row() + (tailpath.ROWS if self.tail else 0)
+        return self.tail_row() + self.tail_count
 
     def mod_wet(self, cond):
         """wet level of the modulation path, per example"""
@@ -208,7 +262,7 @@ class Model(torch.nn.Module):
             cond = torch.zeros(cond.shape[0], 1, device=cond.device)
         f = self.film2(torch.tanh(self.film1(cond)))
         t = self.tail_row()
-        return f[:, t: t + tailpath.ROWS]
+        return f[:, t: t + self.tail_count]
 
     def film(self, cond):
         if cond.shape[1] == 0:
@@ -312,12 +366,17 @@ def echo_windows(model, chosen, starts, length, per, device):
     return torch.stack([w[i // per, s:s + length] for i, s in enumerate(starts)])[:, :, None]
 
 
-def tail_windows(model, chosen, starts, length, per, noise, rate, device):
-    """the tail path's signal for the windows of a batch (each render's channel has its own noise)"""
+def tail_windows(model, chosen, starts, length, per, noise, rate, device, other=False):
+    """
+    the tail path's signal for the windows of a batch (each render's channel has its own noise); other: that of the
+    other channel (a stereo tail's width learns from the difference)
+    """
     first = list(range(0, len(chosen), per))
     Xt = torch.stack([chosen[i][0]["Xt"] for i in first])
     cond = torch.from_numpy(np.stack([chosen[i][0]["cond"] for i in first])).to(device)
-    tail = tailpath.tail_signal(Xt, model.tail_rows(cond), noise[[chosen[i][1] for i in first]], rate)
+    rows = model.tail_rows(cond)
+    channels = [chosen[i][0].get("noiseChannel", chosen[i][1]) ^ int(other) for i in first]
+    tail = tailpath.tail_signal(Xt, rows, tailpath.channel_noise(rows, noise, channels), rate)
     return torch.stack([tail[i // per, s:s + length] for i, s in enumerate(starts)])
 
 
@@ -395,23 +454,32 @@ def evaluate(model, renders, device, channels, noise=None, rate=48000, env=None,
                                  e[:, i:i + 8192].contiguous() if e is not None else None)
                 outs.append(y)
             lstm_preds.append(torch.cat(outs, dim=1)[0, :, 0])
-        errors, spectral = [], []
+        errors, spectral, preds = [], [], []
         for ch in range(channels):
             pred = lstm_preds[ch if model.lfo else 0]
             if model.mod:
                 # every channel has its own LFO phase
                 pred = pred + model.mod_wet(cond)[0] * mod_windows(xg[:x.shape[1]], [(r, ch)], [0], x.shape[1])[0, :, 0]
             if model.tail:
-                pred = pred + tailpath.tail_signal(r["Xt"][None], model.tail_rows(cond), noise[ch:ch + 1], rate)[0, :pred.shape[0]]
+                rows = model.tail_rows(cond)
+                pred = pred + tailpath.tail_signal(r["Xt"][None], rows, tailpath.channel_noise(rows, noise, [r.get("noiseChannel", ch)]), rate)[0, :pred.shape[0]]
+            if model.quant:
+                pred = quantpath.snap(pred[None], r["quant"][ch][None])[0]
             target = torch.from_numpy(np.ascontiguousarray(r["y"][:, ch])).to(device)
             errors.append(float(((pred - target) ** 2).sum() / max(float((target ** 2).sum()), target.shape[0] * SILENCE_POWER)))
             spectral.append(tailpath.full_deviation(target, pred, rate))
-        results.append({"id": r["id"], "label": r["label"], "esr": float(np.mean(errors)), "spectralDb": float(np.mean(spectral))})
+            preds.append(pred)
+        result = {"id": r["id"], "label": r["label"], "esr": float(np.mean(errors)), "spectralDb": float(np.mean(spectral))}
+        if model.tail_width and channels >= 2:
+            # the stereo image: the difference of the channels, phase-blind
+            side = torch.from_numpy(np.ascontiguousarray(r["y"][:, 0] - r["y"][:, 1])).to(device)
+            result["sideDb"] = tailpath.full_deviation(side, preds[0] - preds[1], rate)
+        results.append(result)
     model.train()
     return results
 
 
-def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_model=None):
+def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_model=None, quant_model=None):
     """Weights in RTNeural's layout: LSTM W (in×4h), U (h×4h), b (4h, input + recurrent bias), gate order i f g o."""
     lstm, dense = model.lstm, model.dense
     hidden = lstm.hidden_size
@@ -446,6 +514,9 @@ def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_m
     if lfo_model is not None:
         # the LFO (lfo.py): sin θ, cos θ as LSTM inputs after the level followers, before the knobs
         data["lfo"] = lfo_model
+    if quant_model is not None:
+        # the grid the output is snapped to (quantise.py): its step over the knobs, an offset per channel
+        data["quantiser"] = quant_model
     if model.envelope:
         # level followers: LSTM inputs after x (and the echo path's w), before the knobs
         data["envelope"] = {**levels.describe(rate), "features": levels.FEATURES}
@@ -453,7 +524,9 @@ def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_m
         data["tail"] = {"seconds": tailpath.TAIL_SECONDS, "bands": tailpath.BAND_CENTRES, "decayRange": list(tailpath.DECAY_RANGE),
                         "predelayMax": tailpath.PREDELAY_MAX, "onsetSeconds": tailpath.ONSET_SECONDS,
                         # a linear amount on the whole tail (the last row); models from before have none
-                        "amount": True}
+                        "amount": True,
+                        # a stereo tail's width as one more row after the amount (reverb.WIDTH_ROWS); models from before have none
+                        "width": model.tail_width}
     with open(path, "w") as f:
         json.dump(data, f)
 
@@ -478,6 +551,9 @@ def main():
     parser.add_argument("--tail", type=int, default=1, help="0: no tail path even where the renders keep a reverb tail")
     parser.add_argument("--envelope", type=int, default=1, help="0: no level followers as inputs")
     parser.add_argument("--lfo", type=int, default=1, help="0: no LFO path (an LFO's phase as inputs)")
+    parser.add_argument("--quantise", type=int, default=1, help="0: no quantiser path even where the output lies on a grid")
+    parser.add_argument("--width", type=int, default=1, help="0: a stereo tail without its width (two unrelated noises)")
+    parser.add_argument("--channels", type=int, default=1, help="0: one network for all channels even where they differ")
     parser.add_argument("--modulation", type=int, default=1, help="0: no modulation path even where the clicks show an LFO-moved delay")
     args = parser.parse_args()
 
@@ -525,12 +601,26 @@ def main():
         if lfo_model is not None and args.mode == "stream":
             emit("info", message="the LFO path trains on windows, not streams")
             args.mode = "windows"
+    quant_model = quantpath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], emit) if args.quantise else None
+    if quant_model is not None and args.mode == "stream":
+        emit("info", message="the quantiser path trains on windows, not streams")
+        args.mode = "windows"
     env = None
     if args.envelope:
         longest = max((r["x"] for r in data["renders"]), key=lambda v: v.shape[0])
         env = levels.features(longest, data["rate"])
-    model = Model(len(data["selected"]), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None, tail=tail,
-                  envelope=env is not None, mod=mod_model is not None, lfo=lfopath.INPUTS if lfo_model is not None else 0).to(device)
+    # the channels differ (not only by an LFO's phase, which the paths give per channel): one network that hears
+    # which channel it computes, trained on every channel as a render of its own
+    # (not with a tail: a reverb's channels differ by its decorrelated tail, which the tail's noise and width give)
+    channel_condition = bool(args.channels) and not tail and channels_differ(train)
+    if channel_condition:
+        emit("info", message=f"the channels differ: the network hears which of the {channels} it computes")
+        train, validate = split_channels(train, channels), split_channels(validate, channels)
+        channels = 1
+    model = Model(len(data["selected"]) + int(channel_condition), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None, tail=tail,
+                  envelope=env is not None, mod=mod_model is not None, lfo=lfopath.INPUTS if lfo_model is not None else 0,
+                  tail_width=tail and channels >= 2 and bool(args.width)).to(device)
+    model.quant = quant_model is not None
     rate = data["rate"]
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     started = time.time()
@@ -568,6 +658,9 @@ def main():
             e = envelope_windows(env, starts, x.shape[1], device, chosen if model.lfo else None) if model.envelope or model.lfo else None
             pred, _ = model(x, c, None, w, e)
             p, t = pred[:, args.warmup:], y[:, args.warmup:]
+            if model.quant:
+                # the output snapped to the plugin's grid (straight through)
+                p = quantpath.snap(p[..., 0], np.stack([r["quant"][ch] for r, ch in chosen]))[..., None]
         base = esr(p, t, power).mean() if args.loss == "render" else ((emphasis(p) - emphasis(t)) ** 2).sum() / ((emphasis(t) ** 2).sum() + 1e-8)
         loss = base + (args.stft * stft_loss(p[..., 0], t[..., 0]) if args.stft > 0 else 0.0)
         if (model.tail or model.mod) and streams is None:
@@ -575,10 +668,17 @@ def main():
             # this term)
             extra = p[..., 0].detach()
             if model.tail:
-                extra = extra + tail_windows(model, chosen, starts, x.shape[1], per, noise, rate, device)[:, args.warmup:]
+                tail_here = tail_windows(model, chosen, starts, x.shape[1], per, noise, rate, device)[:, args.warmup:]
+                extra = extra + tail_here
             if model.mod:
                 extra = extra + model.mod_wet(c)[:, None] * mod_windows(xg, chosen, starts, x.shape[1])[:, args.warmup:, 0]
             loss = loss + tailpath.LOSS_WEIGHT * tailpath.deviation(t[..., 0], extra, rate).mean()
+            if model.tail_width:
+                # the stereo tail's width: the difference of the channels, phase-blind (the network's part is the same
+                # in both channels)
+                tail_there = tail_windows(model, chosen, starts, x.shape[1], per, noise, rate, device, other=True)[:, args.warmup:]
+                there = torch.from_numpy(np.stack([r["y"][s:s + x.shape[1], 1 - ch] for (r, ch), s in zip(chosen, starts)])).to(device)[:, args.warmup:]
+                loss = loss + tailpath.LOSS_WEIGHT * tailpath.deviation(t[..., 0] - there, tail_here - tail_there, rate).mean()
         if not torch.isfinite(loss) or skipped >= MAX_SKIPPED:
             # diverged: back to the last good state with half the learning rate (a fresh optimiser state too)
             resets += 1
@@ -613,19 +713,24 @@ def main():
             checked = evaluate(model, validate, device, channels, noise, rate, env, xg)
             # with a tail or a modulated delay the sample error does not see whether they are right: the spectral
             # deviation decides
-            score = float(np.mean([v["spectralDb" if model.tail or model.mod else "esr"] for v in checked]))
+            score = float(np.mean([v["spectralDb" if model.tail or model.mod else "esr"] + 0.5 * v.get("sideDb", 0.0) for v in checked]))
             if score < best:
                 best, best_state = score, {k: v.detach().clone() for k, v in model.state_dict().items()}
-            emit("validation", step=step, seconds=round(elapsed), esr=float(np.mean([v["esr"] for v in checked])), spectralDb=float(np.mean([v["spectralDb"] for v in checked])))
+            emit("validation", step=step, seconds=round(elapsed), esr=float(np.mean([v["esr"] for v in checked])), spectralDb=float(np.mean([v["spectralDb"] for v in checked])),
+                 **({"sideDb": float(np.mean([v["sideDb"] for v in checked]))} if model.tail_width else {}))
 
     if best_state is not None:
-        final = float(np.mean([v["spectralDb" if model.tail or model.mod else "esr"] for v in evaluate(model, validate, device, channels, noise, rate, env, xg)]))
+        final = float(np.mean([v["spectralDb" if model.tail or model.mod else "esr"] + 0.5 * v.get("sideDb", 0.0) for v in evaluate(model, validate, device, channels, noise, rate, env, xg)]))
         if not final <= best:  # (also when the last state gives NaN)
             model.load_state_dict(best_state)
     train_results = evaluate(model, train, device, channels, noise, rate, env, xg)
     validate_results = evaluate(model, validate, device, channels, noise, rate, env, xg)
+    if channel_condition:
+        train_results, validate_results = merge_channels(train_results), merge_channels(validate_results)
     path = os.path.join(args.out, "model.json")
-    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"]}, path, echo_model, data["rate"], mod_model, lfo_model)
+    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"],
+                   # the channel (0, 1) as the last condition after the knobs
+                   "channelCondition": channel_condition}, path, echo_model, data["rate"], mod_model, lfo_model, quant_model)
     if os.environ.get("VCH_NEURAL_DEBUG"):
         for r in sorted(train_results + validate_results, key=lambda r: r["esr"]):
             emit("info", message=f"{r['id']} {r['label']}: ESR {r['esr']:.4f} spectrum {r['spectralDb']:.2f} dB")
@@ -635,6 +740,7 @@ def main():
          validateMedianEsr=float(np.median([r["esr"] for r in validate_results])) if validate_results else None,
          trainSpectralDb=float(np.mean([r["spectralDb"] for r in train_results])),
          validateSpectralDb=float(np.mean([r["spectralDb"] for r in validate_results])) if validate_results else None,
+         validateSideDb=float(np.mean([r["sideDb"] for r in validate_results])) if validate_results and model.tail_width else None,
          worst=sorted(validate_results or train_results, key=lambda r: -r["esr"])[:5])
 
 

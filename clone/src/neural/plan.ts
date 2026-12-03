@@ -42,12 +42,13 @@ function neuralCandidates(parameters: Parameter[], options: Pick<PlanOptions, "i
 
 /**
  * Controls the clone follows, at most MAX_NEURAL_CONTROLS. Left out (at their initial value, in the capture and in the
- * clone): controls that set the channels against each other (one network serves both channels), and for a plugin with
- * more controls the ones that change the sound least on their own (both measured by the survey; without it the first).
+ * clone) for a plugin with more controls: the ones that change the sound least on their own (measured by the survey;
+ * without it the first). Controls that set the channels against each other stay since the network hears which channel
+ * it computes (dsp/neural/train.py, channel condition): a phase switch for one channel, a bitcrusher quantising each
+ * channel its own way (MaBitcrush).
  */
 export function neuralControls(parameters: Parameter[], options: Pick<PlanOptions, "include" | "exclude" | "fixed" | "effects"> = {}): Parameter[] {
-  const opposed = new Set((options.effects ?? []).filter((e) => e.opposed).map((e) => e.index));
-  const candidates = neuralCandidates(parameters, options).filter((p) => !opposed.has(p.index));
+  const candidates = neuralCandidates(parameters, options);
   if (candidates.length <= MAX_NEURAL_CONTROLS || !options.effects?.length) return candidates.slice(0, MAX_NEURAL_CONTROLS);
   const effect = new Map(options.effects.map((e) => [e.index, e.effect]));
   const strongest = new Set([...candidates].sort((a, b) => (effect.get(b.index) ?? 0) - (effect.get(a.index) ?? 0)).slice(0, MAX_NEURAL_CONTROLS));
