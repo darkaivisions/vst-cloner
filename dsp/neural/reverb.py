@@ -18,7 +18,7 @@ import math
 import numpy as np
 import torch
 
-# FFT length for the input convolved with the tail over a whole render (renders ~8 s, tails up to TAIL_SECONDS)
+# FFT length for the input convolved with the tail over a whole render (renders ~11 s, tails up to TAIL_SECONDS)
 NFFT = 1 << 20
 # the tail's length (the clone convolves with the same length)
 TAIL_SECONDS = 6.0

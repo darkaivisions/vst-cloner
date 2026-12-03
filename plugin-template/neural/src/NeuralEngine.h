@@ -201,7 +201,8 @@ namespace vch
         }
         if constexpr (lfoInputs > 0)
         {
-            out.lfoOmega = 2.0 * 3.14159265358979323846 * (double) lfoRate (knobs) / trainedSampleRate;
+            // the curve is only measured down to the slowest LFO the clicks showed: it does not go below it
+            out.lfoOmega = 2.0 * 3.14159265358979323846 * std::max ((double) lfoRate (knobs), lfoLowestHz) / trainedSampleRate;
         }
     }
 

@@ -175,10 +175,10 @@ export const NEURAL_CLICK_PERIOD_SECONDS = 0.02;
 
 /**
  * Training material for the universal (neural) clone: the network learns from whatever it hears, so this short
- * sequence (~8.5 s) excites as much as possible – broadband noise at four levels, a quiet and a loud sweep, level
+ * sequence (~11 s) excites as much as possible – broadband noise at four levels, a quiet and a loud sweep, level
  * staircases at a low and a high frequency (how the plugin reacts to level), a tone burst (attack and release of
  * level-dependent effects), an impulse with its decay (filters, short reverbs, gates closing) and a train of clicks,
- * one every 20 ms for 1.5 s: the time of each click's repeat traces an LFO that moves a delay (chorus, flanger,
+ * one every 20 ms for 4 s: the time of each click's repeat traces an LFO that moves a delay (chorus, flanger,
  * vibrato – dsp/neural/modulation.py), which noise cannot show once the delay sweeps faster than a few samples per
  * window.
  */
@@ -195,7 +195,7 @@ export function neuralSegmentSpecs(sampleRate: number, seed = 1): SegmentSpec[] 
     { id: "steps-high", kind: "levelSteps", seconds: 9 * 0.08, params: steps(2500) },
     { id: "burst", kind: "toneBurst", seconds: burst.lowSeconds + burst.highSeconds + burst.releaseSeconds, params: burst },
     { id: "impulse", kind: "impulse", seconds: 0.6, params: { amplitude: 0.5 } },
-    { id: "clicks", kind: "clicks", seconds: 1.5, params: { periodSeconds: NEURAL_CLICK_PERIOD_SECONDS, amplitude: 0.5 } },
+    { id: "clicks", kind: "clicks", seconds: 4, params: { periodSeconds: NEURAL_CLICK_PERIOD_SECONDS, amplitude: 0.5 } },
     { id: "gap", kind: "silence", seconds: 0.2 },
   ];
 }

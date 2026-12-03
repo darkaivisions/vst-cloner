@@ -24,8 +24,9 @@ import math
 import numpy as np
 import torch
 
-# FFT length for the echo over a whole render (≈ 10.9 s at 48 kHz; renders are ~8 s)
-NFFT = 1 << 19
+# FFT length for the echo over a whole render (≈ 21.8 s at 48 kHz; renders are ~11 s – shorter than the FFT, else
+# the response wraps around and shows an echo at the render's length)
+NFFT = 1 << 20
 # echoes earlier than this belong to the LSTM (it remembers ~20 ms well)
 MIN_SECONDS = 0.02
 # a late peak this far above the median of the late impulse response is an echo

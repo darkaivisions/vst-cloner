@@ -518,8 +518,15 @@ vst-cloner/
      the click's own level for a tremolo) follows a sine, 95 % explained – its rate follows the knobs (the modulation
      path's curves), its phase one lead for all renders (0.507 s as GxChorus's). The LSTM hears sin θ and cos θ after
      the level followers and learns what the LFO does; the clone runs the LFO from its reset. gx_phaser: mean error
-     14.9 → 3.95 %, unseen 15.7 → 3.2 %, settings off by half the signal or more 38 → 3 (C++ clone). Left: mostly wet
-     with a slow LFO (< 3 Hz, the clicks hold under 1.5 periods). Looked for only without a modulation path; no path
+     14.9 → 3.95 %, unseen 15.7 → 3.2 %, settings off by half the signal or more 38 → 3 (C++ clone).
+     Slow LFOs ✔ (3 Dec): the three left were mostly wet at < 1 Hz – measured well, but the rate curve left them out
+     (±20 % over less than a period against a 0.5 % tolerance) and bent below them (−0.004 Hz for 0.62 Hz); a rate
+     error that small still turns the phase half a period over the ~8 s from the reset to the clicks. Clicks 1.5 → 4 s
+     (signal ~8.5 → 11 s; the echo path's FFT 2¹⁹ → 2²⁰, else the response wrapped round into an echo at the
+     render's length), 30 % rate tolerance under 2 periods, the curve held at the slowest rate measured. gx_phaser:
+     LFO in 150 of 151 renders (was 128), rates as the plugin shows them (0.625 for 0.6246 Hz), mean 3.95 → 2.11 %,
+     unseen 3.22 → 2.70 %, none off by half (worst 13.6 %). Others: drowaudio-flanger 0.81 → 0.67 dB unseen,
+     gx_flanger 0.90 → 0.90, GxChorus 1.54 → 1.53; ZamDelay's echo still found. Looked for only without a modulation path; no path
      (correctly) for gxts9, ZamDelay, MVerb, ZamGate, gxtubevibrato. Not covered: ZynPhaser (rate follows the knobs
      in 137 of 197 renders, but its LFO's phase is not tied to the reset – 18 renders line up; as ZynChorus),
      gx_tremolo (its Reset control restarts the LFO on every click, rates above 25 Hz alias at the clicks' 50 Hz:

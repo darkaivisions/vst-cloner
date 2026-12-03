@@ -57,6 +57,8 @@ export interface NeuralModel {
     phases: number[];
     lead: number;
     afterReset: number;
+    /** the slowest rate measured (Hz): the curve is held there below it (older models: none) */
+    lowestHz?: number;
   };
   modulation?: {
     /** the LFO's shape (models from before triangles: a sine) */
@@ -312,6 +314,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr double envelopeFloorDb = ${cppNumber(envelope?.floorDb ?? -120)};`,
     `inline constexpr int lfoInputs = ${LF};`,
     `inline constexpr double lfoAfterReset = ${cppNumber(lfo?.afterReset ?? 0)};`,
+    `inline constexpr double lfoLowestHz = ${cppNumber(lfo?.lowestHz ?? 0)};`,
     `inline constexpr int lfoPhaseCount = ${Math.max(1, lfo?.phases.length ?? 0)};`,
     `inline constexpr double lfoPhases[${Math.max(1, lfo?.phases.length ?? 0)}] = { ${(lfo?.phases.length ? lfo.phases : [0]).map(cppNumber).join(", ")} };`,
     `// level followers, then the LFO's sin θ and cos θ`,

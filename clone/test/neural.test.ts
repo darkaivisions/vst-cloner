@@ -288,12 +288,13 @@ test("universal clone with an LFO path: sin and cos of its phase as LSTM inputs 
     lstm: { W: [row(1), row(7), row(8), row(2), row(3)], U: [row(0), row(0)], b: row(0) },
     dense: { W: [[0.5, -0.5]], b: [0] },
     film: { W1: [[1, 0]], b1: [0], W2: Array.from({ length: 2 * H + 1 + 1 }, () => [0]), b2: new Array(2 * H + 1 + 1).fill(0) },
-    lfo: { feature: "lag1", inputs: 2, kinds: [null, null], knots, rate: { scale: "linear", weights: curve(4.5) }, phases: [0.25], lead: 24338, afterReset: 338 },
+    lfo: { feature: "lag1", inputs: 2, kinds: [null, null], knots, rate: { scale: "linear", weights: curve(4.5) }, phases: [0.25], lead: 24338, afterReset: 338, lowestHz: 0.25 },
   };
   const parameters = [parameter(1, "Mix"), parameter(3, "Speed")];
   const { header } = generateNeuralHeader(model, parameters, "Test");
   assert.match(header, /lfoInputs = 2;/);
   assert.match(header, /lfoAfterReset = 338\.0;/);
+  assert.match(header, /lfoLowestHz = 0\.25;/);
   assert.match(header, /lfoPhases\[1\] = \{ 0\.25 \}/);
   assert.match(header, /inline float lfoRate \(const float\* knobs\)\n\{\n    float sum = 4\.5f;/);
   // the sin and cos rows sit with the level followers, the knobs after them
@@ -302,6 +303,7 @@ test("universal clone with an LFO path: sin and cos of its phase as LSTM inputs 
   assert.throws(() => generateNeuralHeader({ ...model, lfo: undefined }, parameters, "Test"), /LSTM input weights are 5×8, expected 3×8/);
   const plain = generateNeuralHeader({ ...model, lfo: undefined, inputs: 3, lstm: { ...model.lstm, W: [row(1), row(2), row(3)] } }, parameters, "Test").header;
   assert.match(plain, /lfoInputs = 0;/);
+  assert.match(plain, /lfoLowestHz = 0\.0;/);
   assert.match(plain, /inline float lfoRate \(const float\*\) \{ return 0\.0f; \}/);
 });
 

@@ -31,6 +31,9 @@ MIN_EXPLAINED = 0.8
 MIN_SPREAD = {"lag1": 0.01, "energy": 0.05, "click": 0.05}
 # rate (Hz) and phase (rad) the models must give a render to explain it
 TOL_RATE_HZ, TOL_RATE = 0.01, 0.005
+# an LFO the clicks hold for less than this many periods is measured only roughly (gx_phaser at 0.6 Hz: ±20 %):
+# such renders get this share of their rate as tolerance, else the curve leaves them out and bends away below them
+SLOW_PERIODS, TOL_RATE_SLOW = 2.0, 0.3
 TOL_PHASE = 0.6
 # the path is used when the models explain at least this share of the training renders (and this many)
 MIN_SHARE, MIN_RENDERS = 0.2, 16
@@ -104,12 +107,16 @@ def analyse(data, parameters, segments, emit):
     kinds = echopath.control_kinds(data["selected"], parameters, data["positions"])
     cond = np.stack([renders[i]["cond"] for i, _, _ in rows])
     hz = np.array([m["hz"] for _, _, m in rows])
-    found = modpath.fit_curve(cond, hz, kinds, np.ones(len(rows), dtype=bool), np.maximum(TOL_RATE_HZ, TOL_RATE * hz))
+    window = clicks_at[1] / rate
+    tolerance = np.maximum(TOL_RATE_HZ, np.where(hz * window < SLOW_PERIODS, TOL_RATE_SLOW, TOL_RATE) * hz)
+    found = modpath.fit_curve(cond, hz, kinds, np.ones(len(rows), dtype=bool), tolerance)
     if found is None:
         emit("info", message="no LFO path: the LFO's rate does not follow the controls")
         return None
     scale, weights, explained = found
-    F = lambda c: modpath.evaluate(modpath.features(c, kinds), scale, weights)
+    # the curve holds between the measured rates; below the slowest it may bend through 0 (a logarithm's column)
+    lowest = float(hz[explained].min()) if explained.any() else 0.0
+    F = lambda c: np.maximum(modpath.evaluate(modpath.features(c, kinds), scale, weights), lowest)
     omega = 2 * math.pi * hz / rate
     chans = np.array([ch for _, ch, _ in rows])
     phases = np.array([m["phase"] for _, _, m in rows])
@@ -133,6 +140,7 @@ def analyse(data, parameters, segments, emit):
         "kinds": kinds,
         "knots": echopath.KNOTS,
         "rate": {"scale": scale, "weights": [float(v) for v in weights]},
+        "lowestHz": lowest,
         # the LFO's phase when the input begins is phases[ch] + ω · lead; the clone starts it at phases[ch] + ω ·
         # afterReset (the capture's pre-roll ran in between)
         "phases": [float(p) for p in psi],
