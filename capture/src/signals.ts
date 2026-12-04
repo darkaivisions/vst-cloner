@@ -197,6 +197,14 @@ export function neuralSegmentSpecs(sampleRate: number, seed = 1): SegmentSpec[] 
     { id: "impulse", kind: "impulse", seconds: 0.6, params: { amplitude: 0.5 } },
     { id: "clicks", kind: "clicks", seconds: 4, params: { periodSeconds: NEURAL_CLICK_PERIOD_SECONDS, amplitude: 0.5 } },
     { id: "gap", kind: "silence", seconds: 0.2 },
+    // Everything above is the same in every channel. Then noise in one input at a time (params.only: 1 left, 2 right),
+    // after as much silence as a capture's tail (the part before keeps the tail it always had): which input reaches
+    // which output, at which gain and delay – a swap of the channels, a mid/side matrix, two paths that a signal the
+    // same in both inputs merges into one. Dropped for a mono capture (generateTestSignal).
+    { id: "stereo-gap", kind: "silence", seconds: 2 },
+    { id: "stereo-left", kind: "noise", seconds: 0.5, params: { seed: seed + 10, rmsDb: -12, only: 1 } },
+    { id: "stereo-gap-2", kind: "silence", seconds: 1 },
+    { id: "stereo-right", kind: "noise", seconds: 0.5, params: { seed: seed + 11, rmsDb: -12, only: 2 } },
   ];
 }
 
@@ -336,14 +344,19 @@ function renderSegment(segment: Segment, sampleRate: number, out: Float32Array):
   }
 }
 
-/** Renders the signal described by a TestSignalSet (all channels identical). */
+/**
+ * Renders the signal described by a TestSignalSet: every channel the same, except segments with params.only (a
+ * 1-based channel), which play in that channel alone.
+ */
 export function renderTestSignal(set: Pick<TestSignalSet, "sampleRate" | "channels" | "length" | "segments">): Audio {
   const mono = new Float32Array(set.length);
-  for (const segment of set.segments) renderSegment(segment, set.sampleRate, mono);
-  return {
-    sampleRate: set.sampleRate,
-    channels: Array.from({ length: set.channels }, () => mono.slice()),
-  };
+  for (const segment of set.segments) if (!segment.params?.only) renderSegment(segment, set.sampleRate, mono);
+  const channels = Array.from({ length: set.channels }, () => mono.slice());
+  for (const segment of set.segments) {
+    const only = segment.params?.only;
+    if (only && only <= set.channels) renderSegment(segment, set.sampleRate, channels[only - 1]!);
+  }
+  return { sampleRate: set.sampleRate, channels };
 }
 
 export function signalHash(audio: Audio): string {
@@ -360,7 +373,8 @@ export function generateTestSignal(options: { sampleRate: number; channels: numb
   const segments: Segment[] = [];
   let start = 0;
 
-  for (const spec of segmentSpecs(preset, sampleRate, seed)) {
+  // (a segment for one channel the capture does not have is left out)
+  for (const spec of segmentSpecs(preset, sampleRate, seed).filter((spec) => (spec.params?.only ?? 0) <= channels)) {
     const length = Math.max(1, Math.round(spec.seconds * sampleRate));
     segments.push({ id: spec.id, kind: spec.kind, start, length, ...(spec.params ? { params: spec.params } : {}) });
     start += length;
