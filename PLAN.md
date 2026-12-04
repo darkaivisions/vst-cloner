@@ -569,7 +569,24 @@ vst-cloner/
    - Echo time per channel (4 Dec, untested on a plugin): where the channels' echoes are apart in 30 % of the renders
      and a curve per channel explains each, an echo time per channel (the channel as a condition). IEM DualDelay is
      no test (with two channels it runs Ambisonics: the right output is silent), ZynEcho's channels share their echo
-   - Open: ZynChorus; AVX on Windows
+   - Stereo test signal ✔ (4 Dec): the universal signal ends with 2 s of silence, then noise in the left input alone,
+     1 s, noise in the right alone (segments with params.only; a mono capture keeps the left one, older profiles
+     regenerate unchanged). The network trains on the part before (it hears one input per channel); verification
+     and compare feed the clone every channel, so a network clone of a plugin that mixes the channels shows it there
+     (PingPongPan unchanged: unseen 1.03 %). The linear path reads the whole capture: a tap is a pair of an input and
+     a delay (matching pursuit over both inputs' correlations), a source is a delay curve from one input, its input
+     measured – a swap of the channels, a mid/side matrix and two paths at one delay come apart. Gains only for the
+     sources the search found in a channel (Calf's gains of 64³ left an unrouted input far above ZERO). Calf Haas
+     enhancer from a stereo capture: clone mean 0.47 %, unseen 0.13 %, with its side path now measured; x42 balance
+     0.47 % / 0.79 %, as from the mono capture. Captures of stereo plugins grow (outputs no longer stored mono)
+   - Delay curves per switch position ✔ (4 Dec): where a switch picks the control that sets the delay, products of
+     the switch with the controls (a line per position); a position without taps of the curve takes the delay an
+     earlier curve has there (the sources then coincide and the clone sums their gains). A line takes no ridge
+     (1e-6 pulled LSP's 10000-sample slope a sample off); the rounding steps keep the best curve on the way. LSP delay
+     compensator: network 8.4 dB → linear clone typical 0.22 %, sound 0.98 dB, unseen 11.9 %; left: settings where
+     dry and wet cancel (5000× of a near-silent output) and dry gains that ramping and the phase switches change in
+     ways the log-additive model misses
+   - Open: ZynChorus; a network that hears both inputs (crosstalk: reverbs, ping-pong delays); AVX on Windows
      (MSVC has no target_clones – needs a second translation unit and a dispatcher, untested here); editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
