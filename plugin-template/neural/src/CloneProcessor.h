@@ -80,6 +80,12 @@ private:
     /** the host runs at another rate than the network was trained at: the network computes at its own rate */
     bool resample = false;
     std::array<vch::RateAdapter, 2> adapters;
+    /**
+     * crosstalk with the network resampled: each channel's input at the trained rate, from adapters that run exactly
+     * as the channels' own (the same rates and blocks give the same number of model samples)
+     */
+    std::array<vch::RateAdapter, 2> crossAdapters;
+    std::array<std::vector<float>, 2> crossTrained;
 
     /** linear path: gains and delays instead of the network */
     vch::LinearEngine linear;

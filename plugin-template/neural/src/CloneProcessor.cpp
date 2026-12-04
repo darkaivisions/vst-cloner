@@ -41,6 +41,15 @@ void CloneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     resample = std::abs (sampleRate - clonemodel::trainedSampleRate) > 0.5;
     for (auto& adapter : adapters)
         adapter.prepare (sampleRate, clonemodel::trainedSampleRate, std::max (samplesPerBlock, chunkSize));
+    if constexpr (clonemodel::crossInputs > 0)
+    {
+        for (auto& adapter : crossAdapters)
+            adapter.prepare (sampleRate, clonemodel::trainedSampleRate, std::max (samplesPerBlock, chunkSize));
+        // model samples of one chunk, and room to spare
+        const auto capacity = (size_t) std::ceil (chunkSize * std::max (1.0, clonemodel::trainedSampleRate / sampleRate)) + 64;
+        for (auto& trained : crossTrained)
+            trained.reserve (capacity);
+    }
     setLatencySamples (resample ? adapters[0].latency() : 0);
     dcPole = (float) std::exp (-2.0 * juce::MathConstants<double>::pi * dcCutoffHz / sampleRate);
     if constexpr (clonemodel::linearPath)
@@ -72,6 +81,8 @@ void CloneProcessor::reset()
         channelState[ch].reset();
     }
     for (auto& adapter : adapters)
+        adapter.reset();
+    for (auto& adapter : crossAdapters)
         adapter.reset();
     dcIn = {};
     dcOut = {};
@@ -169,9 +180,33 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
             continue;
         }
 
+        // crosstalk: every channel's network also hears the other input (a mono bus: its own), so both inputs are
+        // kept before the channels are overwritten
+        [[maybe_unused]] std::array<std::array<float, chunkSize>, 2> input {};
+        if constexpr (clonemodel::crossInputs > 0)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                std::copy (buffer.getReadPointer (ch) + start, buffer.getReadPointer (ch) + start + n, input[(size_t) ch].begin());
+                if (resample)
+                {
+                    auto& trained = crossTrained[(size_t) ch];
+                    trained.clear();
+                    auto scratch = input[(size_t) ch];
+                    crossAdapters[(size_t) ch].process (scratch.data(), n, [&] (float x)
+                    {
+                        if (trained.size() < trained.capacity())
+                            trained.push_back (x);
+                        return 0.0f;
+                    });
+                }
+            }
+        }
+
         for (int ch = 0; ch < channels; ++ch)
         {
             auto* data = buffer.getWritePointer (ch) + start;
+            [[maybe_unused]] const auto other = (size_t) (channels > 1 ? 1 - ch : ch);
             auto& state = channelState[(size_t) ch];
             const auto& conditions = this->conditions[(size_t) ch];
             if constexpr (clonemodel::tailPath)
@@ -197,6 +232,23 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
                         data[i] = state.process (data[i], conditions);
                 for (int i = 0; i < n; ++i)
                     data[i] += tail[(size_t) i];
+            }
+            else if constexpr (clonemodel::crossInputs > 0)
+            {
+                if (resample)
+                {
+                    const auto& trained = crossTrained[other];
+                    size_t k = 0;
+                    adapters[(size_t) ch].process (data, n, [&] (float x)
+                    {
+                        const float o = k < trained.size() ? trained[k] : 0.0f;
+                        ++k;
+                        return state.process (x, o, conditions);
+                    });
+                }
+                else
+                    for (int i = 0; i < n; ++i)
+                        data[i] = state.process (data[i], input[other][(size_t) i], conditions);
             }
             else if (resample)
                 adapters[(size_t) ch].process (data, n, [&] (float x) { return state.process (x, conditions); });

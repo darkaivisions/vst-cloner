@@ -75,6 +75,11 @@ export interface NeuralModel {
    */
   quantiser?: { kinds: (number[] | null)[]; knots: number; step: ModulationCurve; offsets: number[] };
   /**
+   * Crosstalk (dsp/neural/cross.py): each channel's network also hears the other channel's input – one LSTM input
+   * after the LFO's – and film()'s last row is its dry gain.
+   */
+  cross?: boolean;
+  /**
    * Linear path (dsp/neural/linear.py): no network runs – every output channel is the sum of its sources, the input
    * delayed by delays[j] (samples at the trained rate, rounded) at gains[channel][j] = sign · exp(model). Each model is
    * a constant and per group the products of its controls' features (continuous: hats on `knots` knots without the
@@ -384,11 +389,12 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   const lfo = model.lfo;
   const LF = lfo ? lfo.inputs : 0;
   if (lfo && LF !== 2) throw new Error(`model.json: the LFO path has ${LF} inputs, the clone computes 2 (sin, cos)`);
-  if (W.length !== 1 + echoInputs + E + LF + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + E + LF + C}×${gates}`);
+  const CR = model.cross ? 1 : 0;
+  if (W.length !== 1 + echoInputs + E + LF + CR + C || W[0]!.length !== gates) throw new Error(`model.json: LSTM input weights are ${W.length}×${W[0]?.length}, expected ${1 + echoInputs + E + LF + CR + C}×${gates}`);
   // U is hidden × 4·hidden (h_k → gate j): kept like that, the engine adds one such row per h component
   const uRows = model.lstm.U.flat();
   // knob weights: Wc[c][j]
-  const wc = W.slice(1 + echoInputs + E + LF).flat();
+  const wc = W.slice(1 + echoInputs + E + LF + CR).flat();
   const doubles = (values: number[]) => (values.length ? values : [0]).map((v) => cppNumber(v)).join(", ");
   const filmHidden = model.film.W1.length;
   // models since the level row: gamma, beta, dry and a gain on a logarithmic scale
@@ -397,7 +403,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
   if (model.tail?.width && !model.tail.amount) throw new Error("model.json: a tail's width row needs the amount row before it");
   const tailRows = model.tail ? 2 * model.tail.bands.length + 1 + (model.tail.amount ? 1 : 0) + (model.tail.width ? 1 : 0) : 0;
   const modRows = model.modulation ? 1 : 0;
-  const expected = model.echo || model.tail || model.modulation ? [2 * H + model.outputs + 1 + echoRows + tailRows + modRows] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
+  const expected = model.echo || model.tail || model.modulation || model.cross ? [2 * H + model.outputs + 1 + echoRows + tailRows + modRows + CR] : [2 * H + model.outputs, 2 * H + model.outputs + 1];
   if (!expected.includes(filmRows)) throw new Error(`model.json: FiLM output has ${filmRows} rows, expected ${expected.join(" or ")}`);
   const filmLevel = filmRows >= 2 * H + model.outputs + 1;
 
@@ -443,8 +449,10 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     `inline constexpr double lfoLowestHz = ${cppNumber(lfo?.lowestHz ?? 0)};`,
     `inline constexpr int lfoPhaseCount = ${Math.max(1, lfo?.phases.length ?? 0)};`,
     `inline constexpr double lfoPhases[${Math.max(1, lfo?.phases.length ?? 0)}] = { ${(lfo?.phases.length ? lfo.phases : [0]).map(cppNumber).join(", ")} };`,
-    `// level followers, then the LFO's sin θ and cos θ`,
-    `inline const float lstmWenv[${Math.max(1, E + LF) * gates}] = { ${E + LF ? floats(W.slice(1 + echoInputs, 1 + echoInputs + E + LF).flat()) : floats(new Array(gates).fill(0))} };`,
+    `// crosstalk: the other channel's input is the LSTM's last input before the knobs, film()'s last row its dry gain`,
+    `inline constexpr int crossInputs = ${CR};`,
+    `// level followers, then the LFO's sin θ and cos θ, then the other channel's input`,
+    `inline const float lstmWenv[${Math.max(1, E + LF + CR) * gates}] = { ${E + LF + CR ? floats(W.slice(1 + echoInputs, 1 + echoInputs + E + LF + CR).flat()) : floats(new Array(gates).fill(0))} };`,
     `inline constexpr bool tailPath = ${model.tail ? "true" : "false"};`,
     `inline constexpr int tailRowCount = ${tailRows};`,
     `inline constexpr bool tailAmount = ${model.tail?.amount ? "true" : "false"};`,

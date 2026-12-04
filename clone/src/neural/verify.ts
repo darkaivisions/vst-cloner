@@ -86,8 +86,11 @@ export async function verifyNeuralClone(
 
   const renders = profile.captures.renders;
   // the clone plays as many channels as the original was captured with (the same signal on each), so a tail of noise
-  // that differs per channel shows its width
-  const channels = Math.max(1, Math.min(2, profile.manifest.capture.channels));
+  // that differs per channel shows its width; an original with one output gave one channel (ZamGate: its second input
+  // is the sidechain – the clone's second channel would answer it alone at the signal's end, where the original is
+  // silent)
+  const outputs = profile.manifest.plugin.mainOutputChannels ?? 2;
+  const channels = Math.max(1, Math.min(2, outputs, profile.manifest.capture.channels));
   const job: RenderJob = {
     plugin: clonePath,
     sampleRate,

@@ -338,6 +338,28 @@ test("universal clone whose channels differ: the channel is one more condition a
   assert.match(plain, /numConditions = 1;/);
 });
 
+test("universal clone with crosstalk: the other input is the LSTM's last input before the knobs, its dry gain film()'s last row", () => {
+  const H = 2;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [1], names: ["Width"], hidden: H, inputs: 4, outputs: 1, channelCondition: true, cross: true,
+    // x, the other input, the knob, the channel
+    lstm: { W: [row(1), row(6), row(2), row(9)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    // gamma, beta, dry, level, then the other input's dry gain
+    film: { W1: [[1, 4]], b1: [0], W2: Array.from({ length: 2 * H + 1 + 1 + 1 }, () => [0]), b2: new Array(2 * H + 1 + 1 + 1).fill(0) },
+  };
+  const parameters = [parameter(1, "Width")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /crossInputs = 1;/);
+  assert.match(header, /lstmWenv\[8\] = \{ 6\.0/);
+  assert.match(header, /lstmWc\[16\] = \{ 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 2\.0, 9\.0/);
+  // the dry gain's row is counted
+  assert.throws(() => generateNeuralHeader({ ...model, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test"), /FiLM output has 6 rows, expected 7/);
+  const plain = generateNeuralHeader({ ...model, cross: undefined, inputs: 3, lstm: { ...model.lstm, W: [row(1), row(2), row(9)] }, film: { ...model.film, W2: model.film.W2.slice(1), b2: model.film.b2.slice(1) } }, parameters, "Test").header;
+  assert.match(plain, /crossInputs = 0;/);
+});
+
 test("universal clone with a quantiser path: the grid's step a curve over the knobs, an offset per channel", () => {
   const H = 2;
   const knots = 24;

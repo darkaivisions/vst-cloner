@@ -53,8 +53,9 @@ namespace vch
     constexpr int H = clonemodel::hidden;
     constexpr int C = clonemodel::numConditions;
     constexpr int F = clonemodel::filmHidden;
-    // LSTM inputs between the sample (and echo) and the knobs: level followers, then the LFO path's sin θ, cos θ
-    constexpr int E = clonemodel::envelopeFeatures + clonemodel::lfoInputs;
+    // LSTM inputs between the sample (and echo) and the knobs: level followers, then the LFO path's sin θ, cos θ, then
+    // (crosstalk) the other channel's input
+    constexpr int E = clonemodel::envelopeFeatures + clonemodel::lfoInputs + clonemodel::crossInputs;
 
     struct NeuralConditions
     {
@@ -77,6 +78,8 @@ namespace vch
         double lfoOmega = 0.0;
         // quantiser path: the grid's step
         float quantStep = 1.0f;
+        // crosstalk: the other channel's input passes with this gain (with the output gain)
+        float crossDry = 0.0f;
     };
 
     /** smallest power of two that holds the longest modulated delay and the interpolation taps */
@@ -208,6 +211,8 @@ namespace vch
         }
         if constexpr (quantPath)
             out.quantStep = std::max (quantStep (knobs), 1.0e-6f);
+        if constexpr (crossInputs > 0)
+            out.crossDry = film (2 * H + 2 + (echoPath ? 12 : 0) + tailRowCount + (modPath ? 1 : 0)) * gain;
     }
 
     /** State of one channel. */
@@ -232,6 +237,8 @@ namespace vch
         double lfoPhase = 0.0;
         bool lfoStarted = false;
         int channel = 0;
+        // crosstalk: the other channel's input at this sample
+        float otherInput = 0.0f;
 
         static std::array<double, (size_t) std::max (clonemodel::envelopePeaks, 1)> silentPeaks()
         {
@@ -295,6 +302,7 @@ namespace vch
             peak = silentPeaks();
             power = {};
             env = {};
+            otherInput = 0.0f;
             std::fill (modLine.begin(), modLine.end(), 0.0f);
             modWrite = 0;
             modStarted = false;
@@ -343,6 +351,17 @@ namespace vch
             return k.modWet * m;
         }
 
+        /** with crosstalk: other is the other channel's input at the same time */
+        float process (float x, float other, const NeuralConditions& k)
+        {
+            if constexpr (clonemodel::crossInputs > 0)
+            {
+                env[(size_t) (E - 1)] = other;
+                otherInput = other;
+            }
+            return process (x, k);
+        }
+
         float process (float x, const NeuralConditions& k)
         {
             float y;
@@ -350,6 +369,8 @@ namespace vch
                 y = network (x, k) + modulated (x, k);
             else
                 y = network (x, k);
+            if constexpr (clonemodel::crossInputs > 0)
+                y += k.crossDry * otherInput;
             if constexpr (clonemodel::quantPath)
             {
                 // snapped to the original's grid Δ · (k + offset) (halves to even, as torch.round)

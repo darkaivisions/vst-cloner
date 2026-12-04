@@ -586,7 +586,20 @@ vst-cloner/
      compensator: network 8.4 dB → linear clone typical 0.22 %, sound 0.98 dB, unseen 11.9 %; left: settings where
      dry and wet cancel (5000× of a near-silent output) and dry gains that ramping and the phase switches change in
      ways the log-additive model misses
-   - Open: ZynChorus; a network that hears both inputs (crosstalk: reverbs, ping-pong delays); AVX on Windows
+   - Click train cut for training ✔ (4 Dec): without a modulation or LFO path the 4 s of clicks (a third of the
+     signal) shrink to 0.5 s for training (gxtilttone 11.2 → 2.99 %); the echo path's deconvolution ignores the
+     input's clicks (ZamGate's false echoes at 20/40/100 ms gone, ZamDelay keeps its curve). gx_compressor: the
+     remaining error sits in the clicks part (~12 % against ~1.9 % before it)
+   - Plugins with one input / one output ✔ (4 Dec): no stereo end for one input; verify and compare feed what the
+     original heard and compare only the outputs it has (gx_compressor 19.8 → 3.9 %; ZamGate, whose sidechain JUCE
+     counts as a second main input: typical 8.5 %, sound 2.3 dB)
+   - Crosstalk ✔ (4 Dec, cross.py): where an output answers the other input at the signal's end (≥ 10 % of the
+     renders), each channel's network trains on the whole signal and hears the other input as one more LSTM input
+     with a dry gain of its own (FiLM row); not beside an echo, tail or modulation path. Validation's interval
+     doubles while it takes more than a fifth of the time (whole renders one by one: Bandisto made 10500 instead of
+     18500 steps). mda Bandisto (6 min): typical 19.3 → 18.2 %, sound 3.45 → 2.65 dB, stereo image 7.65 → 2.11 dB
+     (at equal steps 16.7 %, 2.28 dB, 1.98 dB); RezFilter stays inaccurate (36 %), its stereo image 3.4 → 1.5 dB
+   - Open: ZynChorus; AVX on Windows
      (MSVC has no target_clones – needs a second translation unit and a dispatcher, untested here); editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)

@@ -26,6 +26,7 @@ import wave
 import numpy as np
 import torch
 
+import cross as crosspath
 import echo as echopath
 import envelope as levels
 import modulation as modpath
@@ -134,6 +135,8 @@ def trim_clicks(data):
     for r in data["renders"]:
         r["x"] = np.concatenate([r["x"][:start], r["x"][end:]])
         r["y"] = np.concatenate([r["y"][:start], r["y"][end:]])
+        if "xo" in r:
+            r["xo"] = np.concatenate([r["xo"][:start], r["xo"][end:]])
         emphasised = r["y"][1:] - 0.85 * r["y"][:-1]
         r["power"] = max(float((emphasised ** 2).mean()), SILENCE_POWER)
     return True
@@ -166,6 +169,9 @@ ECHO_FEEDBACK_LIMIT = 0.999
 # once skipped every batch from step 1000 to the end of its six minutes)
 MAX_SKIPPED = 50
 ECHO_ROWS = 2 + 2 * echopath.BIQUAD_ROWS
+# steps between validations at first, and the most of the time validation may take (else the interval doubles)
+VALIDATION_EVERY = 500
+VALIDATION_SHARE = 0.2
 # windows taken from one render in a batch with the echo path: its signal over the whole render costs an FFT, so a
 # batch of 32 windows from 8 renders trains five times faster than one from 32 (ZamDelay: 50 instead of 9 steps/s)
 ECHO_WINDOWS_PER_RENDER = 4
@@ -200,6 +206,10 @@ def split_channels(renders, channels):
         for ch in range(channels):
             s = dict(r)
             s["y"] = np.ascontiguousarray(r["y"][:, ch:ch + 1])
+            if "xo" in r:
+                # crosstalk (cross.py): the channel's own input as x, the other's as xo
+                s["x"], s["xo"] = (r["x"], r["xo"]) if ch == 0 else (r["xo"], r["x"])
+                s["input"] = ch
             s["cond"] = np.concatenate([r["cond"], np.array([ch], dtype=np.float32)])
             for key in ("mod", "lfo", "quant"):
                 if key in r:
@@ -234,7 +244,7 @@ class Model(torch.nn.Module):
     The knobs only change when a control moves, so the plugin computes film() per block, not per sample.
     """
 
-    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False, envelope=False, mod=False, lfo=0, tail_width=False):
+    def __init__(self, conditions, hidden, outputs, film_hidden=32, use_film=True, echo=False, tail=False, envelope=False, mod=False, lfo=0, tail_width=False, cross=False):
         super().__init__()
         # a quantiser path (quantise.py): the output snapped to the plugin's grid (set after construction)
         self.quant = False
@@ -255,9 +265,12 @@ class Model(torch.nn.Module):
         # with a tail path (reverb.py) film() also sets the tail's level and decay per band and its predelay: rows after
         # those of the echo path
         self.tail = tail
-        self.lstm = torch.nn.LSTM(1 + int(echo) + (levels.FEATURES if envelope else 0) + lfo + conditions, hidden, batch_first=True)
+        # with crosstalk (cross.py) the LSTM also hears the other channel's input, after the LFO's inputs, and film()
+        # gives it a dry gain: one row after all others
+        self.cross = cross
+        self.lstm = torch.nn.LSTM(1 + int(echo) + (levels.FEATURES if envelope else 0) + lfo + int(cross) + conditions, hidden, batch_first=True)
         self.film1 = torch.nn.Linear(max(1, conditions), film_hidden)
-        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0) + self.tail_count + int(mod))
+        self.film2 = torch.nn.Linear(film_hidden, 2 * hidden + outputs + 1 + (ECHO_ROWS if echo else 0) + self.tail_count + int(mod) + int(cross))
         self.dense = torch.nn.Linear(hidden, outputs)
         self.hidden = hidden
         self.outputs = outputs
@@ -288,6 +301,9 @@ class Model(torch.nn.Module):
 
     def mod_row(self):
         return self.tail_row() + self.tail_count
+
+    def cross_row(self):
+        return self.mod_row() + int(self.mod)
 
     def mod_wet(self, cond):
         """wet level of the modulation path, per example"""
@@ -325,9 +341,9 @@ class Model(torch.nn.Module):
         return echopath.echo_signal(Xf, lag, g, filter_in, filter_loop)
 
     def forward(self, x, cond, state=None, w=None, env=None):
-        # x, w: (batch, time, 1), env: (batch, time, level followers + LFO inputs), cond: (batch, cond)
+        # x, w: (batch, time, 1), env: (batch, time, level followers + LFO inputs + the other input), cond: (batch, cond)
         c = cond.unsqueeze(1).expand(-1, x.shape[1], -1)
-        inputs = [x] + ([w] if self.echo else []) + ([env] if self.envelope or self.lfo else []) + [c]
+        inputs = [x] + ([w] if self.echo else []) + ([env] if self.envelope or self.lfo or self.cross else []) + [c]
         h, state = self.lstm(torch.cat(inputs, dim=2), state)
         if not self.use_film:
             return self.dense(h) + x, state
@@ -336,6 +352,9 @@ class Model(torch.nn.Module):
         if self.echo:
             wet = self.echo_controls(cond)[0]
             y = y + wet[:, None, None] * w
+        if self.cross:
+            f = self.film2(torch.tanh(self.film1(cond if cond.shape[1] else torch.zeros(cond.shape[0], 1, device=cond.device))))
+            y = y + f[:, self.cross_row()][:, None, None] * env[..., -1:]
         return torch.exp(level).unsqueeze(1) * y, state
 
 
@@ -425,14 +444,20 @@ def mod_windows(xg, chosen, starts, length):
     return modpath.signal(xg, params, starts, length, chosen[0][0]["modShape"])[:, :, None]
 
 
-def envelope_windows(env, starts, length, device, chosen=None):
+def envelope_windows(env, starts, length, device, chosen=None, lfo=False, cross=False):
     """
-    the level followers for windows starting at `starts` (one array: every render has the same input), then the LFO
-    path's inputs (each window's render and channel has its own LFO) when `chosen` is given
+    the level followers for windows starting at `starts` (one array: every render has the same input; with crosstalk
+    a render's own, r["env"]), then the LFO path's inputs (lfo: each window's render and channel has its own LFO),
+    then the other input (cross)
     """
-    parts = [np.stack([env[s:s + length] for s in starts])] if env is not None else []
-    if chosen is not None:
+    parts = []
+    if env is not None:
+        own = [r.get("env", env) for r, _ in chosen] if chosen is not None else [env] * len(starts)
+        parts.append(np.stack([e[s:s + length] for e, s in zip(own, starts)]))
+    if lfo:
         parts.append(lfopath.inputs(np.stack([r["lfo"][ch] for r, ch in chosen]), starts, length))
+    if cross:
+        parts.append(np.stack([r["xo"][s:s + length] for (r, _), s in zip(chosen, starts)])[:, :, None])
     return torch.from_numpy(np.concatenate(parts, axis=2)).to(device)
 
 
@@ -484,7 +509,7 @@ def evaluate(model, renders, device, channels, noise=None, rate=48000, env=None,
         lstm_preds = []
         # with an LFO path every channel has its own LFO phase: the network runs once per channel
         for ch in range(channels if model.lfo else 1):
-            e = envelope_windows(env if model.envelope else None, [0], x.shape[1], device, [(r, ch)] if model.lfo else None) if model.envelope or model.lfo else None
+            e = envelope_windows(env if model.envelope else None, [0], x.shape[1], device, [(r, ch)], lfo=bool(model.lfo), cross=model.cross) if model.envelope or model.lfo or model.cross else None
             state = None
             outs = []
             # (cuDNN refuses very long sequences: chunks of 8192 with the state carried on give the same result)
@@ -553,6 +578,9 @@ def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_m
     if lfo_model is not None:
         # the LFO (lfo.py): sin θ, cos θ as LSTM inputs after the level followers, before the knobs
         data["lfo"] = lfo_model
+    if model.cross:
+        # crosstalk (cross.py): the other input is the LSTM's input after the LFO's, its dry gain film()'s last row
+        data["cross"] = True
     if quant_model is not None:
         # the grid the output is snapped to (quantise.py): its step over the knobs, an offset per channel
         data["quantiser"] = quant_model
@@ -626,6 +654,8 @@ def main():
     parser.add_argument("--tail", type=int, default=1, help="0: no tail path even where the renders keep a reverb tail")
     parser.add_argument("--envelope", type=int, default=1, help="0: no level followers as inputs")
     parser.add_argument("--lfo", type=int, default=1, help="0: no LFO path (an LFO's phase as inputs)")
+    parser.add_argument("--trim-clicks", type=int, default=1, help="0: train on the whole click train even without a modulation or LFO path")
+    parser.add_argument("--cross", type=int, default=1, help="0: each channel hears its own input only, even where outputs answer the other input")
     parser.add_argument("--quantise", type=int, default=1, help="0: no quantiser path even where the output lies on a grid")
     parser.add_argument("--width", type=int, default=1, help="0: a stereo tail without its width (two unrelated noises)")
     parser.add_argument("--channels", type=int, default=1, help="0: one network for all channels even where they differ")
@@ -683,7 +713,20 @@ def main():
         if lfo_model is not None and args.mode == "stream":
             emit("info", message="the LFO path trains on windows, not streams")
             args.mode = "windows"
-    if mod_model is None and lfo_model is None and trim_clicks(data):
+    # an output that answers the other input (cross.py): the network trains on the whole signal and hears both inputs
+    # (not beside an echo, tail or modulation path: they compute one signal from one input for both channels)
+    crossed = crosspath.detect(data, train) if args.cross else 0.0
+    cross = crossed >= crosspath.MIN_SHARE
+    if cross and (echo_model is not None or tail or mod_model is not None):
+        emit("info", message=f"no crosstalk path beside the echo, tail or modulation path (an output answers the other input in {crossed:.0%} of the training renders)")
+        cross = False
+    if cross:
+        crosspath.use_full_signal(data)
+        emit("info", message=f"crosstalk: an output answers the other input in {crossed:.0%} of the training renders – each channel's network hears both inputs")
+        if args.mode == "stream":
+            emit("info", message="the crosstalk path trains on windows, not streams")
+            args.mode = "windows"
+    if args.trim_clicks and mod_model is None and lfo_model is None and trim_clicks(data):
         # the input changed: the spectra of the echo and tail paths again
         if echo_model is not None:
             echopath.spectra(data["renders"], device)
@@ -694,27 +737,36 @@ def main():
     if quant_model is not None and args.mode == "stream":
         emit("info", message="the quantiser path trains on windows, not streams")
         args.mode = "windows"
-    env = None
+    env, env_other = None, None
     if args.envelope:
-        longest = max((r["x"] for r in data["renders"]), key=lambda v: v.shape[0])
-        env = levels.features(longest, data["rate"])
+        longest = max(data["renders"], key=lambda r: r["x"].shape[0])
+        env = levels.features(longest["x"], data["rate"])
+        # with crosstalk the channels' own inputs differ: the level followers of each
+        env_other = levels.features(longest["xo"], data["rate"]) if cross else None
     # the channels differ (not only by an LFO's phase, which the paths give per channel): one network that hears
     # which channel it computes, trained on every channel as a render of its own
     # (not with a tail: a reverb's channels differ by its decorrelated tail, which the tail's noise and width give)
-    channel_condition = bool(args.channels) and ((not tail and channels_differ(train)) or (echo_model is not None and "channels" in echo_model))
+    channel_condition = cross or (bool(args.channels) and ((not tail and channels_differ(train)) or (echo_model is not None and "channels" in echo_model)))
     if channel_condition:
         emit("info", message=f"the channels differ: the network hears which of the {channels} it computes")
         train, validate = split_channels(train, channels), split_channels(validate, channels)
         channels = 1
+        if env_other is not None:
+            for r in train + validate:
+                r["env"] = env if r["input"] == 0 else env_other
     model = Model(len(data["selected"]) + int(channel_condition), args.hidden, 1, use_film=bool(args.film), echo=echo_model is not None, tail=tail,
                   envelope=env is not None, mod=mod_model is not None, lfo=lfopath.INPUTS if lfo_model is not None else 0,
-                  tail_width=tail and channels >= 2 and bool(args.width)).to(device)
+                  tail_width=tail and channels >= 2 and bool(args.width), cross=cross).to(device)
     model.quant = quant_model is not None
     rate = data["rate"]
     optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
     started = time.time()
     budget = args.minutes * 60
     step, best, best_state = 0, math.inf, None
+    # validation plays whole renders one by one: with split channels and crosstalk's longer signal it took as long as
+    # the steps between (Bandisto: 10500 instead of 18500 steps in 6 min) – its interval doubles while it takes more
+    # than VALIDATION_SHARE of the time
+    every, since = VALIDATION_EVERY, time.time()
     # last state with a finite loss, and a factor on the learning rate that halves after every divergence
     good_state, lr_scale, resets = {k: v.detach().clone() for k, v in model.state_dict().items()}, 1.0, 0
     skipped = 0
@@ -744,7 +796,7 @@ def main():
             x, y, c, power, chosen, starts = batches(train, channels, args.window, args.warmup, args.batch, rng, per)
             x, y, c, power = (torch.from_numpy(a).to(device) for a in (x, y, c, power))
             w = echo_windows(model, chosen, starts, x.shape[1], per, device) if model.echo else None
-            e = envelope_windows(env, starts, x.shape[1], device, chosen if model.lfo else None) if model.envelope or model.lfo else None
+            e = envelope_windows(env if model.envelope else None, starts, x.shape[1], device, chosen, lfo=bool(model.lfo), cross=model.cross) if model.envelope or model.lfo or model.cross else None
             pred, _ = model(x, c, None, w, e)
             p, t = pred[:, args.warmup:], y[:, args.warmup:]
             if model.quant:
@@ -798,8 +850,12 @@ def main():
             good_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         if step % 50 == 0:
             emit("progress", step=step, steps=total or 0, seconds=round(elapsed), budget=round(budget), loss=float(loss))
-        if step % 500 == 0 and validate:
+        if step % every == 0 and validate:
+            checking = time.time()
             checked = evaluate(model, validate, device, channels, noise, rate, env, xg)
+            if time.time() - checking > VALIDATION_SHARE * (time.time() - since):
+                every *= 2
+            since = time.time()
             # with a tail or a modulated delay the sample error does not see whether they are right: the spectral
             # deviation decides
             score = float(np.mean([v["spectralDb" if model.tail or model.mod else "esr"] + 0.5 * v.get("sideDb", 0.0) for v in checked]))
