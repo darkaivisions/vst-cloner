@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pluginInfo, regenerateTestSignal, runHost, type RenderJob } from "@vst-cloner/capture";
@@ -108,11 +108,15 @@ export async function verifyNeuralClone(
     })),
   };
 
-  const workDir = await mkdtemp(join(tmpdir(), "vch-verify-"));
+  // VCH_VERIFY_DIR: render into this directory and keep it (experiments: the clone's outputs beside the captures)
+  const keep = process.env.VCH_VERIFY_DIR;
+  const workDir = keep ? (await mkdir(keep, { recursive: true }), keep) : await mkdtemp(join(tmpdir(), "vch-verify-"));
   try {
-    // the test signal as captured: its end plays one input at a time (a channel the capture did not have repeats the last)
+    // the test signal as the original heard it: its end plays one input at a time (a channel the capture did not have
+    // repeats the last); a plugin with one input heard only the first channel
     const signal = regenerateTestSignal(profile.testSignals).audio.channels;
-    await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: Array.from({ length: channels }, (_, ch) => signal[Math.min(ch, signal.length - 1)]!) }));
+    const heard = profile.manifest.plugin.mainInputChannels === 1 ? 1 : signal.length;
+    await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: Array.from({ length: channels }, (_, ch) => signal[Math.min(ch, heard - 1)]!) }));
     await writeFile(join(workDir, "job.json"), JSON.stringify(job));
     log("info", `Measuring the clone with ${renders.length} measured settings …`);
     await runHost(["render", join(workDir, "job.json")], host);
@@ -154,6 +158,6 @@ export async function verifyNeuralClone(
       settings: rows.map((r) => ({ id: r.id, esr: Math.round(r.esr * 1e5) / 1e5 })),
     };
   } finally {
-    await rm(workDir, { recursive: true, force: true });
+    if (!keep) await rm(workDir, { recursive: true, force: true });
   }
 }

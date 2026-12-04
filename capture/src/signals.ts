@@ -10,6 +10,8 @@ interface SegmentSpec {
   kind: SegmentKind;
   seconds: number;
   params?: Record<string, number>;
+  /** only where the plugin has two inputs (the stereo end of the neural signal) */
+  stereo?: true;
 }
 
 export type SignalPreset = "full" | "eq" | "dynamics" | "gate" | "distortion" | "delay" | "duck" | "modulation" | "reverb" | "neural";
@@ -200,11 +202,11 @@ export function neuralSegmentSpecs(sampleRate: number, seed = 1): SegmentSpec[] 
     // Everything above is the same in every channel. Then noise in one input at a time (params.only: 1 left, 2 right),
     // after as much silence as a capture's tail (the part before keeps the tail it always had): which input reaches
     // which output, at which gain and delay – a swap of the channels, a mid/side matrix, two paths that a signal the
-    // same in both inputs merges into one. Dropped for a mono capture (generateTestSignal).
-    { id: "stereo-gap", kind: "silence", seconds: 2 },
-    { id: "stereo-left", kind: "noise", seconds: 0.5, params: { seed: seed + 10, rmsDb: -12, only: 1 } },
-    { id: "stereo-gap-2", kind: "silence", seconds: 1 },
-    { id: "stereo-right", kind: "noise", seconds: 0.5, params: { seed: seed + 11, rmsDb: -12, only: 2 } },
+    // same in both inputs merges into one. Dropped for a mono capture or a plugin with one input (generateTestSignal).
+    { id: "stereo-gap", kind: "silence", seconds: 2, stereo: true },
+    { id: "stereo-left", kind: "noise", seconds: 0.5, params: { seed: seed + 10, rmsDb: -12, only: 1 }, stereo: true },
+    { id: "stereo-gap-2", kind: "silence", seconds: 1, stereo: true },
+    { id: "stereo-right", kind: "noise", seconds: 0.5, params: { seed: seed + 11, rmsDb: -12, only: 2 }, stereo: true },
   ];
 }
 
@@ -368,13 +370,18 @@ export interface GeneratedSignal {
   set: TestSignalSet;
 }
 
-export function generateTestSignal(options: { sampleRate: number; channels: number; seed?: number; preset?: SignalPreset }): GeneratedSignal {
+/**
+ * channels: of the capture; inputs: the plugin's (default: as many) – a plugin with one input hears only the first
+ * channel, so segments for one input alone (params.only) and the stereo end are left out where there are fewer.
+ */
+export function generateTestSignal(options: { sampleRate: number; channels: number; inputs?: number; seed?: number; preset?: SignalPreset }): GeneratedSignal {
   const { sampleRate, channels, seed = 1, preset = "full" } = options;
+  const inputs = Math.min(channels, options.inputs ?? channels);
   const segments: Segment[] = [];
   let start = 0;
 
-  // (a segment for one channel the capture does not have is left out)
-  for (const spec of segmentSpecs(preset, sampleRate, seed).filter((spec) => (spec.params?.only ?? 0) <= channels)) {
+  const kept = (spec: SegmentSpec) => (spec.params?.only ?? 0) <= inputs && (!spec.stereo || inputs >= 2);
+  for (const spec of segmentSpecs(preset, sampleRate, seed).filter(kept)) {
     const length = Math.max(1, Math.round(spec.seconds * sampleRate));
     segments.push({ id: spec.id, kind: spec.kind, start, length, ...(spec.params ? { params: spec.params } : {}) });
     start += length;

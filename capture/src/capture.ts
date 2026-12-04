@@ -193,6 +193,8 @@ export async function capture(options: CaptureOptions): Promise<Profile> {
   const signal = generateTestSignal({
     sampleRate: options.sampleRate,
     channels: options.channels,
+    // (a plugin with one input hears only the first channel: no segments for one input alone)
+    inputs: Math.max(1, info.mainInputChannels),
     seed: options.plan.seed,
     preset: options.planner?.signalFor?.(info) ?? options.planner?.signalPreset ?? "full",
   });

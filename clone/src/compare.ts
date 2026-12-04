@@ -93,8 +93,10 @@ export async function compareClones(
     };
     const workDir = await mkdtemp(join(tmpdir(), "vch-compare-"));
     try {
-      // every channel of the test signal (the universal signal's end plays one input at a time)
-      const input = regenerateTestSignal(reference.testSignals).audio.channels;
+      // every channel of the test signal (the universal signal's end plays one input at a time) – the first alone where
+      // the original has one input
+      const all = regenerateTestSignal(reference.testSignals).audio.channels;
+      const input = reference.manifest.plugin.mainInputChannels === 1 ? all.slice(0, 1) : all;
       await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: input }));
       await writeFile(join(workDir, "job.json"), JSON.stringify(job));
       log("info", `${candidate.name}: rendering ${renders.length} settings …`);

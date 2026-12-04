@@ -42,9 +42,12 @@ test("universal test signal ends with noise in one input at a time", () => {
   // everything before is the same in both channels
   const before = Math.min(l.start, r.start);
   for (let i = 0; i < before; i++) if (left[i] !== right[i]) assert.fail(`channels differ at ${i}`);
-  // a mono capture keeps only what plays in its one channel
-  const mono = generateTestSignal({ sampleRate: 48000, channels: 1, preset: "neural" });
-  assert.deepEqual(mono.set.segments.filter((s) => s.params?.only).map((s) => s.params!.only), [1]);
+  // a mono capture, or a plugin with one input in a stereo capture, has no stereo end (it hears the first channel)
+  for (const options of [{ channels: 1 }, { channels: 2, inputs: 1 }]) {
+    const one = generateTestSignal({ sampleRate: 48000, preset: "neural", ...options });
+    assert.equal(one.set.segments.at(-1)!.id, "gap");
+    assert.ok(!one.set.segments.some((s) => s.id.startsWith("stereo-")));
+  }
   assert.equal(regenerateTestSignal(set).verified, true);
 });
 

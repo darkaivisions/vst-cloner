@@ -52,6 +52,22 @@ MIN_SHARE, MIN_RENDERS = 0.2, 16
 DIFFER_SHARE = 0.3
 
 
+def without_clicks(x, y, segments):
+    """
+    x with the click train silenced: its clicks every 20 ms deconvolve into a peak at a multiple of 20 ms wherever the
+    plugin answers them non-linearly (ZamGate: 'echoes' of exactly 20, 40, 100 ms in 95 of 351 renders). y keeps
+    them – a long delay's echoes of the noise land there (ZamDelay: 399 → 248 renders explained with y silenced too);
+    the answers to clicks the input then lacks are only noise to the deconvolution.
+    """
+    clicks = next((s for s in segments if s.get("kind") == "clicks"), None)
+    if clicks is None:
+        return x, y
+    a, b = clicks["start"], clicks["start"] + clicks["length"]
+    x = x.copy()
+    x[a:b] = 0.0
+    return x, y
+
+
 def detect(x, y, rate):
     """(lag in samples, strength) of the strongest echo, strength 0 when the peak is not sharp; y: (frames, channels)"""
     X = np.fft.rfft(x, NFFT)
@@ -178,7 +194,7 @@ def analyse(data, parameters, emit, per_channel=True):
             return found
     lags, strengths = [], []
     for r in renders:
-        lag, strength = detect(r["x"], r["y"], rate)
+        lag, strength = detect(*without_clicks(r["x"], r["y"], data["segments"]), rate)
         lags.append(lag)
         strengths.append(strength)
     lags, strengths = np.array(lags), np.array(strengths)
@@ -214,7 +230,7 @@ def analyse_channels(data, cond, kinds, train, length, emit):
     strengths = np.zeros((len(renders), channels))
     for i, r in enumerate(renders):
         for ch in range(channels):
-            lags[i, ch], strengths[i, ch] = detect(r["x"], r["y"][:, ch:ch + 1], rate)
+            lags[i, ch], strengths[i, ch] = detect(*without_clicks(r["x"], r["y"][:, ch:ch + 1], data["segments"]), rate)
     ok = train[:, None] & (strengths > MIN_STRENGTH) & (lags < length - 0.05 * rate)
     both = ok.all(axis=1)
     if both.sum() < MIN_RENDERS:
