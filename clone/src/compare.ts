@@ -93,17 +93,19 @@ export async function compareClones(
     };
     const workDir = await mkdtemp(join(tmpdir(), "vch-compare-"));
     try {
-      const input = regenerateTestSignal(reference.testSignals).audio.channels[0]!;
-      await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: [input] }));
+      // every channel of the test signal (the universal signal's end plays one input at a time)
+      const input = regenerateTestSignal(reference.testSignals).audio.channels;
+      await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: input }));
       await writeFile(join(workDir, "job.json"), JSON.stringify(job));
       log("info", `${candidate.name}: rendering ${renders.length} settings …`);
       await runHost(["render", join(workDir, "job.json")], host);
       const esrs: number[] = [], spectral: number[] = [];
       for (const r of renders) {
-        const clone = decodeWav(await readFile(join(workDir, "out", `${r.id}.wav`))).channels[0]!;
+        const clone = decodeWav(await readFile(join(workDir, "out", `${r.id}.wav`))).channels;
         const original = readCapture(reference, r).channels;
-        esrs.push(mean(original.map((channel) => esr(channel, clone))));
-        spectral.push(mean(original.map((channel) => spectralDeviationDb(channel, clone, sampleRate))));
+        const of = (ch: number) => clone[Math.min(ch, clone.length - 1)]!;
+        esrs.push(mean(original.map((channel, ch) => esr(channel, of(ch)))));
+        spectral.push(mean(original.map((channel, ch) => spectralDeviationDb(channel, of(ch), sampleRate))));
       }
       results.push({
         name: candidate.name,

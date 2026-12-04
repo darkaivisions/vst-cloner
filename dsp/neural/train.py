@@ -62,8 +62,16 @@ def load_profile(directory):
     # of the position a value falls into, so it never has to learn a jump between two neighbouring values
     positions_path = os.path.join(directory, "positions.json")
     positions = {int(k): v for k, v in json.load(open(positions_path)).items()} if os.path.exists(positions_path) else {}
-    x, rate = read_wav(os.path.join(directory, "input.wav"))
-    x = x[:, 0]
+    xs, rate = read_wav(os.path.join(directory, "input.wav"))
+    x = xs[:, 0]
+    # where the test signal's segments lie (the modulation path reads the click train)
+    signals_path = os.path.join(directory, "test-signals.json")
+    segments = json.load(open(signals_path)).get("segments", []) if os.path.exists(signals_path) else []
+    # the end of the universal signal plays noise in one input at a time (capture/src/signals.ts): the linear path
+    # reads there which input reaches which output (r["yall"], data["inputs"]); everything else – the network
+    # hears one input per channel – takes what comes before (r["x"], r["y"])
+    alone = [seg["start"] for seg in segments if (seg.get("params") or {}).get("only")]
+    cut = min(alone) if alone and xs.shape[1] >= 2 else None
     renders = []
     for r in captures:
         y, _ = read_wav(os.path.join(directory, r["file"]))
@@ -94,11 +102,15 @@ def load_profile(directory):
     for r in renders:
         if r["y"].shape[1] < channels:
             r["y"] = np.repeat(r["y"][:, :1], channels, axis=1)
+        if cut is not None:
+            r["yall"] = r["y"]
+            r["y"] = r["y"][:cut]
+            r["x"] = r["x"][:cut]
+            emphasised = r["y"][1:] - 0.85 * r["y"][:-1]
+            r["power"] = max(float((emphasised ** 2).mean()), SILENCE_POWER)
     names = {p["index"]: p["name"] for p in parameters}
-    # where the test signal's segments lie (the modulation path reads the click train)
-    signals_path = os.path.join(directory, "test-signals.json")
-    segments = json.load(open(signals_path)).get("segments", []) if os.path.exists(signals_path) else []
     return {"rate": rate, "selected": selected, "names": [names[i] for i in selected], "renders": renders,
+            "inputs": xs if cut is not None else None,
             "positions": [positions.get(i) for i in selected], "segments": segments,
             # the plugin ran this long after its reset before the input began
             "prerollSeconds": float(manifest["capture"].get("prerollSeconds", 0.5))}
@@ -542,11 +554,12 @@ def linear_result(args, data, lin_model, channels, train, validate, device):
 
     def results(renders):
         out = []
+        stereo = lin_model.get("stereo")
         for r in renders:
-            pred = linpath.render(r)
+            pred = linpath.render(r, data["inputs"] if stereo else None)
             errors, spectral = [], []
             for ch in range(channels):
-                target = r["y"][:, ch].astype(np.float64)
+                target = (r["yall"] if stereo else r["y"])[:, ch].astype(np.float64)
                 errors.append(float(((pred[:, ch] - target) ** 2).sum() / max(float((target ** 2).sum()), target.shape[0] * SILENCE_POWER)))
                 spectral.append(tailpath.full_deviation(torch.from_numpy(target.astype(np.float32)).to(device), torch.from_numpy(pred[:, ch].astype(np.float32)).to(device), data["rate"]))
             out.append({"id": r["id"], "label": r["label"], "esr": float(np.mean(errors)), "spectralDb": float(np.mean(spectral))})

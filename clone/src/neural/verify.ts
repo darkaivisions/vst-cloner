@@ -110,8 +110,9 @@ export async function verifyNeuralClone(
 
   const workDir = await mkdtemp(join(tmpdir(), "vch-verify-"));
   try {
-    const input = regenerateTestSignal(profile.testSignals).audio.channels[0]!;
-    await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: Array.from({ length: channels }, () => input) }));
+    // the test signal as captured: its end plays one input at a time (a channel the capture did not have repeats the last)
+    const signal = regenerateTestSignal(profile.testSignals).audio.channels;
+    await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: Array.from({ length: channels }, (_, ch) => signal[Math.min(ch, signal.length - 1)]!) }));
     await writeFile(join(workDir, "job.json"), JSON.stringify(job));
     log("info", `Measuring the clone with ${renders.length} measured settings …`);
     await runHost(["render", join(workDir, "job.json")], host);

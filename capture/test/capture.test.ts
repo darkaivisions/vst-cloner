@@ -30,6 +30,24 @@ test("test signal is deterministic and regenerable", () => {
   assert.notEqual(other.set.sha256, a.set.sha256);
 });
 
+test("universal test signal ends with noise in one input at a time", () => {
+  const { audio, set } = generateTestSignal({ sampleRate: 48000, channels: 2, preset: "neural" });
+  const [left, right] = audio.channels as [Float32Array, Float32Array];
+  const energy = (x: Float32Array, start: number, length: number) => x.subarray(start, start + length).reduce((a, v) => a + v * v, 0);
+  const alone = set.segments.filter((s) => s.params?.only);
+  assert.deepEqual(alone.map((s) => s.params!.only), [1, 2]);
+  const [l, r] = alone as [(typeof alone)[number], (typeof alone)[number]];
+  assert.ok(energy(left, l.start, l.length) > 100 && energy(right, l.start, l.length) === 0);
+  assert.ok(energy(right, r.start, r.length) > 100 && energy(left, r.start, r.length) === 0);
+  // everything before is the same in both channels
+  const before = Math.min(l.start, r.start);
+  for (let i = 0; i < before; i++) if (left[i] !== right[i]) assert.fail(`channels differ at ${i}`);
+  // a mono capture keeps only what plays in its one channel
+  const mono = generateTestSignal({ sampleRate: 48000, channels: 1, preset: "neural" });
+  assert.deepEqual(mono.set.segments.filter((s) => s.params?.only).map((s) => s.params!.only), [1]);
+  assert.equal(regenerateTestSignal(set).verified, true);
+});
+
 test("test signal stays within full scale and segments are contiguous", () => {
   const { audio, set } = generateTestSignal({ sampleRate: 44100, channels: 1 });
   let peak = 0;
