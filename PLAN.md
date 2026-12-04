@@ -599,8 +599,12 @@ vst-cloner/
      doubles while it takes more than a fifth of the time (whole renders one by one: Bandisto made 10500 instead of
      18500 steps). mda Bandisto (6 min): typical 19.3 → 18.2 %, sound 3.45 → 2.65 dB, stereo image 7.65 → 2.11 dB
      (at equal steps 16.7 %, 2.28 dB, 1.98 dB); RezFilter stays inaccurate (36 %), its stereo image 3.4 → 1.5 dB
-   - Open: ZynChorus; AVX on Windows
-     (MSVC has no target_clones – needs a second translation unit and a dispatcher, untested here); editor
+   - AVX2 beyond Linux ✔ (4 Dec): MSVC on x64 compiles the network's step once more in NeuralStepAvx2.cpp with
+     /arch:AVX2 and picks it from CPUID (OSXSAVE/XCR0 checked); other GCC/Clang (macOS on Intel) a target("avx2")
+     copy with __builtin_cpu_supports; Linux keeps target_clones. The step body and its helpers are static, so the
+     AVX2 unit exports stepAvx2 alone. Tested here with GCC through VCH_STEP_UNIT=ON: Bandisto clone bit-identical
+     to the target_clones build; MSVC itself untested
+   - Open: ZynChorus; editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
 8. **yabridge check** ✔ – selecting a Windows plugin runs a second of audio through it via yabridge and says

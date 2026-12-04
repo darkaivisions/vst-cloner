@@ -43,6 +43,19 @@ juce_add_plugin(vch_clone
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
 target_sources(vch_clone PRIVATE src/CloneProcessor.cpp src/CloneEditor.cpp)
+
+# the network's step with AVX2 beside the plain one (NeuralEngine.h): MSVC has no per-function targets, so on x64 the
+# step is compiled once more in a unit of its own; VCH_STEP_UNIT forces that way elsewhere too (a test of it with GCC)
+option(VCH_STEP_UNIT "Compile the AVX2 step in a unit of its own (default with MSVC on x64)" OFF)
+if((MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64") OR VCH_STEP_UNIT)
+    target_sources(vch_clone PRIVATE src/NeuralStepAvx2.cpp)
+    target_compile_definitions(vch_clone PRIVATE VCH_STEP_UNIT=1)
+    if(MSVC)
+        set_source_files_properties(src/NeuralStepAvx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+    else()
+        set_source_files_properties(src/NeuralStepAvx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+    endif()
+endif()
 target_include_directories(vch_clone PRIVATE src ${CLONE_GENERATED_DIR})
 
 target_compile_definitions(vch_clone PUBLIC

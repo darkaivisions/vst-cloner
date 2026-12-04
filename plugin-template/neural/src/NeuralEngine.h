@@ -40,12 +40,27 @@
 #include <cmath>
 #include <vector>
 
-// The per-sample step is compiled twice on Linux (GCC/Clang): with AVX2 and for any x86-64 CPU; the loader picks
-// the AVX2 version where the CPU has it (2.2 % instead of 4.6 % of a core per channel at 64 units).
-#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && defined(__linux__)
- #define VCH_MULTIVERSION __attribute__ ((target_clones ("avx2", "default")))
+// The per-sample step is compiled twice for x86-64 – with AVX2 and for any CPU – and the AVX2 version runs where the
+// CPU has it (2.2 % instead of 4.6 % of a core per channel at 64 units):
+//  - Linux, GCC/Clang: target_clones (the loader picks);
+//  - MSVC (VCH_STEP_UNIT, set by CMakeLists.txt for x64): no per-function targets – NeuralStepAvx2.cpp compiles the
+//    step alone with /arch:AVX2, picked at run time from CPUID;
+//  - other GCC/Clang (macOS on Intel, MinGW): a target("avx2") copy, picked with __builtin_cpu_supports.
+// The step body and the helpers it calls have internal linkage (static), so the AVX2 unit's copies never stand in for
+// the plain ones at link time.
+#if defined(VCH_STEP_UNIT)
+ #define VCH_STEP_DISPATCH_UNIT 1
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && defined(__linux__)
+ #define VCH_STEP_DISPATCH_CLONES 1
+#elif (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && ! defined(_MSC_VER)
+ #define VCH_STEP_DISPATCH_TARGET 1
+#endif
+
+#if defined(_MSC_VER) && ! defined(__clang__)
+ #define VCH_FORCE_INLINE __forceinline
+ #include <intrin.h>
 #else
- #define VCH_MULTIVERSION
+ #define VCH_FORCE_INLINE inline __attribute__ ((always_inline))
 #endif
 
 namespace vch
@@ -104,16 +119,17 @@ namespace vch
      * tanh as a rational function (Padé 7/6, clamped): about 10× cheaper than std::tanh, error below 1e-4 – far
      * below what the network itself gets wrong. Branch-free, so the loops over the hidden state vectorise.
      */
-    inline float fastTanh (float v)
+    // (no std::clamp: a library function the AVX2 unit might emit out of line – see above)
+    static VCH_FORCE_INLINE float fastTanh (float v)
     {
-        const float x = std::clamp (v, -4.97f, 4.97f);
+        const float x = v < -4.97f ? -4.97f : (4.97f < v ? 4.97f : v);
         const float x2 = x * x;
         const float num = x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)));
         const float den = 135135.0f + x2 * (62370.0f + x2 * (3150.0f + x2 * 28.0f));
         return num / den;
     }
 
-    inline float fastSigmoid (float v) { return 0.5f * fastTanh (0.5f * v) + 0.5f; }
+    static VCH_FORCE_INLINE float fastSigmoid (float v) { return 0.5f * fastTanh (0.5f * v) + 0.5f; }
 
     /** knobs: normalised values of the conditioning controls, in the order of the model */
     inline void computeConditions (const float* knobs, NeuralConditions& out)
@@ -214,6 +230,106 @@ namespace vch
         if constexpr (crossInputs > 0)
             out.crossDry = film (2 * H + 2 + (echoPath ? 12 : 0) + tailRowCount + (modPath ? 1 : 0)) * gain;
     }
+
+    // one sample through the LSTM and the output layer
+    // (the three arrays never overlap – __restrict lets the loops vectorise without overlap checks)
+    static VCH_FORCE_INLINE float stepBody (float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn,
+                                            const float* __restrict levels, const NeuralConditions& k)
+    {
+        using namespace clonemodel;
+        if constexpr (echoPath)
+            for (int j = 0; j < 4 * H; ++j)
+                g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x + lstmWe[j] * echoIn;
+        else
+            for (int j = 0; j < 4 * H; ++j)
+                g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x;
+        for (int e = 0; e < E; ++e)
+        {
+            const float v = levels[e];
+            const float* w = lstmWenv + e * 4 * H;
+            for (int j = 0; j < 4 * H; ++j)
+                g[j] += w[j] * v;
+        }
+        // gates += U·h as a sum of columns: every inner loop runs over contiguous gate rows and vectorises
+        // (a dot product per gate would not – the compiler may not reorder its additions)
+        for (int i = 0; i < H; ++i)
+        {
+            const float hi = h[i];
+            const float* u = lstmU + i * 4 * H;
+            for (int j = 0; j < 4 * H; ++j)
+                g[j] += u[j] * hi;
+        }
+        float y = k.outBias + k.dry * x;
+        for (int i = 0; i < H; ++i)
+        {
+            const float in = fastSigmoid (g[i]);
+            const float forget = fastSigmoid (g[H + i]);
+            const float cell = fastTanh (g[2 * H + i]);
+            const float out = fastSigmoid (g[3 * H + i]);
+            c[i] = forget * c[i] + in * cell;
+            h[i] = out * fastTanh (c[i]);
+            y += k.outWeight[(size_t) i] * h[i];
+        }
+        return y;
+    }
+
+#define VCH_STEP_PARAMS float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn, const float* __restrict levels, const NeuralConditions& k
+#if defined(VCH_STEP_DISPATCH_UNIT)
+    float stepAvx2 (VCH_STEP_PARAMS); // NeuralStepAvx2.cpp
+#endif
+
+// (not in the AVX2 unit: its code must not run before the check, and a static's initialiser runs at load)
+#if defined(VCH_STEP_DISPATCH_UNIT) && ! defined(VCH_STEP_AVX2_UNIT)
+
+    static bool cpuHasAvx2()
+    {
+ #if defined(_MSC_VER)
+        int r[4];
+        __cpuid (r, 0);
+        if (r[0] < 7)
+            return false;
+        __cpuid (r, 1);
+        // AVX and the OS saving the YMM registers (OSXSAVE, then XCR0 bits 1 and 2)
+        if ((r[2] & (1 << 27)) == 0 || (r[2] & (1 << 28)) == 0 || (_xgetbv (0) & 6) != 6)
+            return false;
+        __cpuidex (r, 7, 0);
+        return (r[1] & (1 << 5)) != 0;
+ #else
+        return __builtin_cpu_supports ("avx2");
+ #endif
+    }
+
+    static const bool hasAvx2 = cpuHasAvx2();
+#endif
+
+#if ! defined(VCH_STEP_AVX2_UNIT)
+ #if defined(VCH_STEP_DISPATCH_CLONES)
+    __attribute__ ((target_clones ("avx2", "default")))
+ #endif
+    static float step (VCH_STEP_PARAMS)
+    {
+ #if defined(VCH_STEP_DISPATCH_UNIT)
+        if (hasAvx2)
+            return stepAvx2 (h, c, g, x, echoIn, levels, k);
+ #endif
+        return stepBody (h, c, g, x, echoIn, levels, k);
+    }
+ #if defined(VCH_STEP_DISPATCH_TARGET)
+    __attribute__ ((target ("avx2"))) static float stepAvx2 (VCH_STEP_PARAMS) { return stepBody (h, c, g, x, echoIn, levels, k); }
+
+    static float stepDispatch (VCH_STEP_PARAMS)
+    {
+        static const bool avx2 = __builtin_cpu_supports ("avx2");
+        return avx2 ? stepAvx2 (h, c, g, x, echoIn, levels, k) : step (h, c, g, x, echoIn, levels, k);
+    }
+  #define VCH_STEP stepDispatch
+ #else
+  #define VCH_STEP step
+ #endif
+#else
+ // (the AVX2 unit uses no NeuralChannel: its members are never emitted there)
+ #define VCH_STEP stepBody
+#endif
 
     /** State of one channel. */
     struct NeuralChannel
@@ -388,7 +504,7 @@ namespace vch
             if constexpr (clonemodel::lfoInputs > 0)
                 lfo (k);
             if constexpr (! clonemodel::echoPath)
-                return step (h.data(), c.data(), gates.data(), x, 0.0f, env.data(), k);
+                return VCH_STEP (h.data(), c.data(), gates.data(), x, 0.0f, env.data(), k);
             else
             {
                 constexpr int mask = echoBufferSize() - 1;
@@ -396,52 +512,11 @@ namespace vch
                 float delayed = 0.0f;
                 for (int t = 0; t < 4; ++t)
                     delayed += k.echoTaps[(size_t) t] * line[(echoWrite - (k.echoDelay - 1 + t)) & mask];
-                const float y = step (h.data(), c.data(), gates.data(), x, delayed, env.data(), k) + k.echoWet * delayed;
+                const float y = VCH_STEP (h.data(), c.data(), gates.data(), x, delayed, env.data(), k) + k.echoWet * delayed;
                 echoLine[(size_t) echoWrite] = biquad (k.echoIn, inState, x) + k.echoFeedback * biquad (k.echoLoop, loopState, delayed);
                 echoWrite = (echoWrite + 1) & mask;
                 return y;
             }
-        }
-
-        // (the three arrays never overlap – __restrict lets the loops vectorise without overlap checks)
-        static VCH_MULTIVERSION float step (float* __restrict h, float* __restrict c, float* __restrict g, float x, float echoIn,
-                                            const float* __restrict levels, const NeuralConditions& k)
-        {
-            using namespace clonemodel;
-            if constexpr (echoPath)
-                for (int j = 0; j < 4 * H; ++j)
-                    g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x + lstmWe[j] * echoIn;
-            else
-                for (int j = 0; j < 4 * H; ++j)
-                    g[j] = k.gateBias[(size_t) j] + lstmWx[j] * x;
-            for (int e = 0; e < E; ++e)
-            {
-                const float v = levels[e];
-                const float* w = lstmWenv + e * 4 * H;
-                for (int j = 0; j < 4 * H; ++j)
-                    g[j] += w[j] * v;
-            }
-            // gates += U·h as a sum of columns: every inner loop runs over contiguous gate rows and vectorises
-            // (a dot product per gate would not – the compiler may not reorder its additions)
-            for (int i = 0; i < H; ++i)
-            {
-                const float hi = h[i];
-                const float* u = lstmU + i * 4 * H;
-                for (int j = 0; j < 4 * H; ++j)
-                    g[j] += u[j] * hi;
-            }
-            float y = k.outBias + k.dry * x;
-            for (int i = 0; i < H; ++i)
-            {
-                const float in = fastSigmoid (g[i]);
-                const float forget = fastSigmoid (g[H + i]);
-                const float cell = fastTanh (g[2 * H + i]);
-                const float out = fastSigmoid (g[3 * H + i]);
-                c[i] = forget * c[i] + in * cell;
-                h[i] = out * fastTanh (c[i]);
-                y += k.outWeight[(size_t) i] * h[i];
-            }
-            return y;
         }
     };
 } // namespace vch
