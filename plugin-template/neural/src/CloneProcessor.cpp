@@ -43,6 +43,13 @@ void CloneProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         adapter.prepare (sampleRate, clonemodel::trainedSampleRate, std::max (samplesPerBlock, chunkSize));
     setLatencySamples (resample ? adapters[0].latency() : 0);
     dcPole = (float) std::exp (-2.0 * juce::MathConstants<double>::pi * dcCutoffHz / sampleRate);
+    if constexpr (clonemodel::linearPath)
+    {
+        // no network: no resampling, no latency
+        resample = false;
+        setLatencySamples (0);
+        linear.prepare (sampleRate, std::max (samplesPerBlock, chunkSize));
+    }
     if constexpr (clonemodel::tailPath)
     {
         tailBuilder.stopThread (2000);
@@ -68,6 +75,7 @@ void CloneProcessor::reset()
         adapter.reset();
     dcIn = {};
     dcOut = {};
+    linear.reset();
     if constexpr (clonemodel::tailPath)
     {
         ++tailGeneration;
@@ -82,6 +90,11 @@ void CloneProcessor::reset()
 
 void CloneProcessor::computeConditions()
 {
+    if constexpr (clonemodel::linearPath)
+    {
+        linear.update (knobs.data());
+        return;
+    }
     if constexpr (clonemodel::channelCondition)
     {
         // the channel is the last condition
@@ -145,6 +158,15 @@ void CloneProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiB
             // (the tail follows the first channel's conditions)
             if constexpr (clonemodel::tailPath)
                 tailBuilder.post (vch::tailConditions (conditions[0].tailRows.data()), tailGeneration);
+        }
+
+        if constexpr (clonemodel::linearPath)
+        {
+            std::array<float*, 2> data {};
+            for (int ch = 0; ch < channels; ++ch)
+                data[(size_t) ch] = buffer.getWritePointer (ch) + start;
+            linear.process (data.data(), channels, n);
+            continue;
         }
 
         for (int ch = 0; ch < channels; ++ch)

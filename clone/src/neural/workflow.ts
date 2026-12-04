@@ -14,7 +14,7 @@ import { esrToDb, verifyNeuralClone, type NeuralVerifyReport } from "./verify.ts
 export const NEURAL_MODEL_FILE = "model/neural.json";
 export const NEURAL_REPORT_FILE = "report.json";
 /** Raised whenever the network or its training changes; older stored models are trained again. */
-export const NEURAL_REVISION = 9;
+export const NEURAL_REVISION = 10;
 
 /** Whether a profile was captured with the neural plan (or already holds a network). */
 export function isNeuralProfile(profile: Profile): boolean {
@@ -43,10 +43,15 @@ export function neuralVerdict(esr: number): string {
 const percent = (esr: number) => `${(esr * 100).toFixed(esr < 0.1 ? 2 : 1)} % (${esrToDb(esr).toFixed(1)} dB)`;
 
 export function formatNeuralModel(model: NeuralModel & { trainEsr?: number; validateEsr?: number; trainSpectralDb?: number; validateSpectralDb?: number }): string[] {
-  const lines = [
-    `Universal clone: recurrent network (LSTM, ${model.hidden} units) conditioned on ${model.parameters.length} control${model.parameters.length === 1 ? "" : "s"}` +
-      (model.names.length ? ` (${model.names.join(", ")})` : ""),
-  ];
+  const lines = model.linear
+    ? [
+        `Universal clone: linear – every output channel is the input at ${model.linear.sources} ${model.linear.sources === 1 ? "delay" : "delays"} and gains that follow ${model.parameters.length} control${model.parameters.length === 1 ? "" : "s"}` +
+          (model.names.length ? ` (${model.names.join(", ")})` : "") + "; no network runs",
+      ]
+    : [
+        `Universal clone: recurrent network (LSTM, ${model.hidden} units) conditioned on ${model.parameters.length} control${model.parameters.length === 1 ? "" : "s"}` +
+          (model.names.length ? ` (${model.names.join(", ")})` : ""),
+      ];
   if (model.tail) lines.push(`Reverb tail: decaying noise per octave band, its level, decay and predelay set by the controls`);
   if (model.echo) lines.push(`Echo: a feedback delay whose time follows the controls (up to ${(model.echo.maxLag / model.sampleRate).toFixed(1)} s)`);
   if (model.modulation) lines.push(`Modulation: a delay moved by an LFO (chorus, flanger, vibrato) – centre, depth and rate${model.modulation.feedback ? ", and the feedback through it," : ""} follow the controls`);

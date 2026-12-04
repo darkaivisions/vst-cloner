@@ -31,6 +31,7 @@ import envelope as levels
 import modulation as modpath
 import lfo as lfopath
 import quantise as quantpath
+import linear as linpath
 import reverb as tailpath
 
 
@@ -168,6 +169,9 @@ def split_channels(renders, channels):
             for key in ("mod", "lfo", "quant"):
                 if key in r:
                     s[key] = r[key][ch:ch + 1]
+            if "lags" in r:
+                # the echo path per channel: this channel's echo time
+                s["lag"] = r["lags"][ch]
             s["noiseChannel"] = ch
             emphasised = s["y"][1:, 0] - 0.85 * s["y"][:-1, 0]
             s["power"] = max(float((emphasised ** 2).mean()), SILENCE_POWER)
@@ -531,6 +535,41 @@ def export(model, meta, path, echo_model=None, rate=48000, mod_model=None, lfo_m
         json.dump(data, f)
 
 
+def linear_result(args, data, lin_model, channels, train, validate, device):
+    """the linear path alone: no network to train – its errors, and a model.json with an untrained network beside it
+    (the plugin template compiles one; the clone does not run it)"""
+    started = time.time()
+
+    def results(renders):
+        out = []
+        for r in renders:
+            pred = linpath.render(r)
+            errors, spectral = [], []
+            for ch in range(channels):
+                target = r["y"][:, ch].astype(np.float64)
+                errors.append(float(((pred[:, ch] - target) ** 2).sum() / max(float((target ** 2).sum()), target.shape[0] * SILENCE_POWER)))
+                spectral.append(tailpath.full_deviation(torch.from_numpy(target.astype(np.float32)).to(device), torch.from_numpy(pred[:, ch].astype(np.float32)).to(device), data["rate"]))
+            out.append({"id": r["id"], "label": r["label"], "esr": float(np.mean(errors)), "spectralDb": float(np.mean(spectral))})
+        return out
+
+    train_results, validate_results = results(train), results(validate)
+    model = Model(len(data["selected"]), args.hidden, 1).to(device)
+    path = os.path.join(args.out, "model.json")
+    export(model, {"sampleRate": data["rate"], "parameters": data["selected"], "names": data["names"], "positions": data["positions"],
+                   "channelCondition": False, "linear": lin_model}, path)
+    if os.environ.get("VCH_NEURAL_DEBUG"):
+        for r in sorted(train_results + validate_results, key=lambda r: r["esr"]):
+            emit("info", message=f"{r['id']} {r['label']}: ESR {r['esr']:.4f} spectrum {r['spectralDb']:.2f} dB")
+    emit("result", model=path, steps=0, seconds=round(time.time() - started),
+         trainEsr=float(np.mean([r["esr"] for r in train_results])),
+         validateEsr=float(np.mean([r["esr"] for r in validate_results])) if validate_results else None,
+         validateMedianEsr=float(np.median([r["esr"] for r in validate_results])) if validate_results else None,
+         trainSpectralDb=float(np.mean([r["spectralDb"] for r in train_results])),
+         validateSpectralDb=float(np.mean([r["spectralDb"] for r in validate_results])) if validate_results else None,
+         validateSideDb=None,
+         worst=sorted(validate_results or train_results, key=lambda r: -r["esr"])[:5])
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", required=True)
@@ -555,6 +594,7 @@ def main():
     parser.add_argument("--width", type=int, default=1, help="0: a stereo tail without its width (two unrelated noises)")
     parser.add_argument("--channels", type=int, default=1, help="0: one network for all channels even where they differ")
     parser.add_argument("--modulation", type=int, default=1, help="0: no modulation path even where the clicks show an LFO-moved delay")
+    parser.add_argument("--linear", type=int, default=1, help="0: no linear path even where the output is the input at a few gains and delays")
     args = parser.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -569,7 +609,13 @@ def main():
     validate = [r for r in data["renders"] if r["purpose"] == "validate"]
     emit("info", message=f"{len(train)} training and {len(validate)} validation renders, {len(data['selected'])} controls ({', '.join(data['names'])}), {channels} channel(s)")
 
-    echo_model = echopath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], emit) if args.echo else None
+    lin_model = linpath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], emit) if args.linear else None
+    if lin_model is not None:
+        linear_result(args, data, lin_model, channels, train, validate, device)
+        return
+
+    # (an echo per channel needs the network to hear the channel)
+    echo_model = echopath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], emit, per_channel=bool(args.channels)) if args.echo else None
     if echo_model is not None:
         echopath.spectra(data["renders"], device)
         if args.mode == "stream":
@@ -612,7 +658,7 @@ def main():
     # the channels differ (not only by an LFO's phase, which the paths give per channel): one network that hears
     # which channel it computes, trained on every channel as a render of its own
     # (not with a tail: a reverb's channels differ by its decorrelated tail, which the tail's noise and width give)
-    channel_condition = bool(args.channels) and not tail and channels_differ(train)
+    channel_condition = bool(args.channels) and ((not tail and channels_differ(train)) or (echo_model is not None and "channels" in echo_model))
     if channel_condition:
         emit("info", message=f"the channels differ: the network hears which of the {channels} it computes")
         train, validate = split_channels(train, channels), split_channels(validate, channels)

@@ -6,6 +6,7 @@
 #include "NeuralEngine.h"
 #include "RateAdapter.h"
 #include "TailEngine.h"
+#include "LinearEngine.h"
 
 #include <array>
 #include <vector>
@@ -79,6 +80,9 @@ private:
     /** the host runs at another rate than the network was trained at: the network computes at its own rate */
     bool resample = false;
     std::array<vch::RateAdapter, 2> adapters;
+
+    /** linear path: gains and delays instead of the network */
+    vch::LinearEngine linear;
 
     /** tail path: a convolution per channel (noise of its own), its impulse rebuilt on a thread when the knobs move */
     std::array<vch::TailConvolver, 2> tails;

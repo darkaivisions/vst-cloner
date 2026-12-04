@@ -362,6 +362,68 @@ test("universal clone with a quantiser path: the grid's step a curve over the kn
   assert.match(plain, /inline float quantStep \(const float\*\) \{ return 1\.0f; \}/);
 });
 
+test("universal clone with a linear path: gains and delays over the knobs, a sign per switch combination", () => {
+  const H = 2;
+  const knots = 24;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  // a continuous delay knob (knots + 2 features) and a switch with 2 positions (1 feature)
+  const delay = new Array(1 + knots + 2).fill(0);
+  delay[knots + 2] = 2000;
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [0, 1], names: ["Delay", "Invert"], hidden: H, inputs: 3, outputs: 1,
+    lstm: { W: [row(1), row(2), row(3)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1, 1]], b1: [0], W2: Array.from({ length: 2 * H + 1 + 1 }, () => [0]), b2: new Array(2 * H + 1 + 1).fill(0) },
+    linear: {
+      kinds: [null, [0, 1]], knots, logFloor: 1e-3, sources: 1, channels: 2, inputs: [-1], maxDelay: 2000,
+      delays: [{ groups: [[0]], weights: delay }],
+      // left: log gain 0.5 plus the product of the delay's features with the switch's; right: a constant
+      gains: [[{ groups: [[0, 1]], weights: [0.5, ...new Array(knots + 2).fill(0.25)], signs: [1, -1] }], [{ groups: [], weights: [0], signs: [0, 1] }]],
+    },
+  };
+  const parameters = [parameter(0, "Delay"), parameter(1, "Invert")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /linearPath = true;/);
+  assert.match(header, /linearSources = 1, linearChannels = 2, linearKnots = 24, linearMaxPositions = 2, linearMaxDelay = 2000;/);
+  assert.match(header, /linearKind\[2\] = \{ 0, 2 \}/);
+  assert.match(header, /linearPositions\[2\]\[2\] = \{ \{ 0\.0f \}, \{ 0\.0f, 1\.0f \} \}/);
+  assert.match(header, /linearInputs\[1\] = \{ -1 \}/);
+  // models: the delay, then the gains channel by channel
+  assert.match(header, /linearWeightStart\[4\] = \{ 0, 27, 54, 55 \}/);
+  assert.match(header, /linearGroups\[5\] = \{ 1, 0, 2, 0, 1 \}/);
+  assert.match(header, /linearGroupCount\[4\] = \{ 1, 1, 0, 0 \}/);
+  assert.match(header, /linearSigns\[4\] = \{ 1, -1, 0, 1 \}/);
+  assert.match(header, /linearSignStart\[2\] = \{ 0, 2 \}/);
+  assert.throws(() => generateNeuralHeader({ ...model, linear: { ...model.linear!, delays: [{ groups: [[0]], weights: [1] }] } }, parameters, "Test"), /linear model 0 has 1 weights, expected 27/);
+  assert.throws(() => generateNeuralHeader({ ...model, linear: { ...model.linear!, gains: [model.linear!.gains[0]!] } }, parameters, "Test"), /not 2 channels × 1 sources/);
+  assert.throws(() => generateNeuralHeader({ ...model, linear: { ...model.linear!, gains: [[{ ...model.linear!.gains[0]![0]!, signs: [1] }], model.linear!.gains[1]!] } }, parameters, "Test"), /1 signs, expected 2 combinations/);
+  const plain = generateNeuralHeader({ ...model, linear: undefined }, parameters, "Test").header;
+  assert.match(plain, /linearPath = false;/);
+});
+
+test("universal clone with an echo time per channel: the channel after the knobs picks the curve", () => {
+  const H = 2;
+  const knots = 24;
+  const row = (v: number) => new Array(4 * H).fill(v);
+  const curve = (c: number) => [c, ...new Array(knots - 1).fill(0)];
+  const rows = 2 * H + 1 + 1 + 12;
+  const model: NeuralModel = {
+    sampleRate: 48000, parameters: [0], names: ["Time"], hidden: H, inputs: 4, outputs: 1, channelCondition: true,
+    // x, the echo, the knob, the channel
+    lstm: { W: [row(1), row(2), row(3), row(4)], U: [row(0), row(0)], b: row(0) },
+    dense: { W: [[0.5, -0.5]], b: [0] },
+    film: { W1: [[1, 1]], b1: [0], W2: Array.from({ length: rows }, () => [0]), b2: new Array(rows).fill(0) },
+    echo: { scale: "linear", kinds: [null], knots, weights: curve(100), maxLag: 9000, feedbackLimit: 0.999, poleLimit: 0.995, peakPoints: 512,
+            channels: [{ scale: "linear", weights: curve(100) }, { scale: "log", weights: curve(5) }] },
+  };
+  const parameters = [parameter(0, "Time")];
+  const { header } = generateNeuralHeader(model, parameters, "Test");
+  assert.match(header, /inline float echoLagChannel0 \(const float\* knobs\)\n\{\n    float sum = 100\.0f;/);
+  assert.match(header, /inline float echoLagChannel1 \(const float\* knobs\)\n\{\n    float sum = 5\.0f;/);
+  assert.match(header, /const int channel = std::clamp \(\(int\) std::lround \(knobs\[1\]\), 0, 1\);/);
+  assert.throws(() => generateNeuralHeader({ ...model, channelCondition: false, inputs: 3, lstm: { ...model.lstm, W: [row(1), row(2), row(3)] }, film: { ...model.film, W1: [[1]] } }, parameters, "Test"), /echo time per channel needs the channel/);
+});
+
 test("the universal test signal ends with a train of clicks that traces an LFO", () => {
   const specs = neuralSegmentSpecs(48000);
   const clicks = specs.find((s) => s.kind === "clicks");

@@ -55,10 +55,14 @@ export function dynamicsCloneParameters(
     const monotonic = value && direction !== 0 && value.points.every((pt, i, all) => i === 0 || Math.sign(pt[1] - all[i - 1]![1]) !== -direction);
     if (value && monotonic) {
       const [lo, hi] = tableRange(value);
+      // strictly monotonic: the host stores a parameter as its value and reads it back as tableNorm(value) – where two
+      // neighbours share a value (rounded texts) that lands on the first of them, so the clone heard another setting
+      // than the original was given (x42 balance: a delay a sample short in 27 of 433 settings)
+      const points = value.points.filter((pt, i, all) => i === 0 || pt[1] !== all[i - 1]![1]);
       return {
         id, name: p.name, original: p.index, kind: "continuous",
         defaultValue: Math.min(hi, Math.max(lo, tableValue(value, norm))),
-        points: value.points, log: value.log, unit: value.unit || label,
+        points, log: value.log, unit: value.unit || label,
         ...(textDecimals(p) !== undefined ? { decimals: textDecimals(p)! } : {}),
       };
     }

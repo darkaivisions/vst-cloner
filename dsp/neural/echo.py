@@ -48,6 +48,8 @@ PEAK_POINTS = 512
 TOL_SAMPLES, TOL_REL = 8.0, 0.0005
 # the echo path is used when the model explains at least this share of the training renders (and this many)
 MIN_SHARE, MIN_RENDERS = 0.2, 16
+# the channels' echoes are apart (a model per channel) in at least this share of the renders with an echo in both
+DIFFER_SHARE = 0.3
 
 
 def detect(x, y, rate):
@@ -154,26 +156,35 @@ def predict(cond, kinds, scale, weights):
     return evaluate(features(cond, kinds), scale, weights)
 
 
-def analyse(data, parameters, emit):
+def analyse(data, parameters, emit, per_channel=True):
     """
     Finds the echo in the renders of a loaded profile. Returns the time model ({scale, kinds, knots, weights}) and sets
-    r["lag"] (samples, 0 = none) on every render, or returns None when the plugin shows no consistent echo.
+    r["lag"] (samples, 0 = none) on every render, or returns None when the plugin shows no consistent echo. Where the
+    channels' echoes follow different controls (per_channel; a dual delay), one model per channel ("channels": [{scale,
+    weights}, …]) and r["lags"] per channel – the network then hears which channel it computes.
     """
     rate = data["rate"]
     renders = data["renders"]
+    length = renders[0]["x"].shape[0]
+    train = np.array([r["purpose"] != "validate" for r in renders])
+    if not data["selected"]:
+        return None
+    cond = np.stack([r["cond"] for r in renders])
+    kinds = control_kinds(data["selected"], parameters, data["positions"])
+    channels = renders[0]["y"].shape[1]
+    if channels >= 2 and per_channel:
+        found = analyse_channels(data, cond, kinds, train, length, emit)
+        if found is not None:
+            return found
     lags, strengths = [], []
     for r in renders:
         lag, strength = detect(r["x"], r["y"], rate)
         lags.append(lag)
         strengths.append(strength)
     lags, strengths = np.array(lags), np.array(strengths)
-    length = renders[0]["x"].shape[0]
-    train = np.array([r["purpose"] != "validate" for r in renders])
     ok = train & (strengths > MIN_STRENGTH) & (lags < length - 0.05 * rate)
-    if ok.sum() < MIN_RENDERS or not data["selected"]:
+    if ok.sum() < MIN_RENDERS:
         return None
-    cond = np.stack([r["cond"] for r in renders])
-    kinds = control_kinds(data["selected"], parameters, data["positions"])
     found = fit(cond, lags, kinds, ok)
     if found is None:
         return None
@@ -189,6 +200,49 @@ def analyse(data, parameters, emit):
     # the clone's delay line: room for the longest time the model gives the measured settings, and some more
     longest = max([r["lag"] for r in renders] + [float(lags[explained].max())])
     return {"scale": scale, "kinds": kinds, "knots": KNOTS, "weights": [float(w) for w in weights], "maxLag": int(math.ceil(1.25 * longest)) + 8}
+
+
+def analyse_channels(data, cond, kinds, train, length, emit):
+    """
+    the echo of every channel on its own: where the channels' times differ in at least DIFFER_SHARE of the renders that
+    show an echo in both, and a model per channel explains enough of its renders, one time model per channel
+    """
+    rate = data["rate"]
+    renders = data["renders"]
+    channels = renders[0]["y"].shape[1]
+    lags = np.zeros((len(renders), channels))
+    strengths = np.zeros((len(renders), channels))
+    for i, r in enumerate(renders):
+        for ch in range(channels):
+            lags[i, ch], strengths[i, ch] = detect(r["x"], r["y"][:, ch:ch + 1], rate)
+    ok = train[:, None] & (strengths > MIN_STRENGTH) & (lags < length - 0.05 * rate)
+    both = ok.all(axis=1)
+    if both.sum() < MIN_RENDERS:
+        return None
+    apart = np.abs(lags[both, 0] - lags[both, 1]) > np.maximum(TOL_SAMPLES, TOL_REL * lags[both].max(axis=1))
+    if apart.mean() < DIFFER_SHARE:
+        return None
+    models = []
+    for ch in range(channels):
+        found = fit(cond, lags[:, ch], kinds, ok[:, ch])
+        if found is None or found[2].sum() < max(MIN_RENDERS, MIN_SHARE * train.sum()):
+            emit("info", message=f"no echo path per channel: channel {ch}'s echo time follows the controls in only {0 if found is None else int(found[2].sum())} of {int(train.sum())} training renders")
+            return None
+        models.append(found)
+    predicted = np.stack([predict(cond, kinds, scale, weights) for scale, weights, _ in models], axis=1)
+    for r, p in zip(renders, predicted):
+        r["lags"] = [float(v) if 2.0 <= v < NFFT // 2 else 0.0 for v in p]
+        r["lag"] = r["lags"][0]
+    parts = []
+    for ch, (scale, _, explained) in enumerate(models):
+        times = lags[explained, ch] / rate * 1000
+        parts.append(f"channel {ch}: {times.min():.0f} … {times.max():.0f} ms in {int(explained.sum())}")
+    emit("info", message=f"echo path per channel: the channels' echo times follow the controls apart ({'; '.join(parts)} of {int(train.sum())} training renders)")
+    longest = max([max(r["lags"]) for r in renders] + [float(lags[m[2], ch].max()) for ch, m in enumerate(models)])
+    first = models[0]
+    return {"scale": first[0], "kinds": kinds, "knots": KNOTS, "weights": [float(w) for w in first[1]],
+            "channels": [{"scale": scale, "weights": [float(w) for w in weights]} for scale, weights, _ in models],
+            "maxLag": int(math.ceil(1.25 * longest)) + 8}
 
 
 def spectra(renders, device):

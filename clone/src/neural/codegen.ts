@@ -43,7 +43,8 @@ export interface NeuralModel {
    * followers in dB (instant attack, a fixed fall per sample) and power followers (one-pole), scaled (dB + offset) / scale
    */
   envelope?: { peakDecayDb: number[]; rmsSmooth: number[]; offsetDb: number; scaleDb: number; floorDb: number; features: number };
-  echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number };
+  /** channels: an echo time model per channel (a dual delay; the channel is a condition) – models from before: none */
+  echo?: { scale: "linear" | "log"; kinds: (number[] | null)[]; knots: number; weights: number[]; maxLag: number; feedbackLimit: number; poleLimit: number; peakPoints: number; channels?: { scale: "linear" | "log"; weights: number[] }[] };
   /**
    * Modulation path (dsp/neural/modulation.py): the input through a delay an LFO moves, d = centre + depth · sin(phase),
    * added to the output beside the network with film()'s last row as its wet level. Centre, depth (samples) and rate
@@ -73,6 +74,25 @@ export interface NeuralModel {
    * knobs through a curve as the modulation path's, one offset per channel
    */
   quantiser?: { kinds: (number[] | null)[]; knots: number; step: ModulationCurve; offsets: number[] };
+  /**
+   * Linear path (dsp/neural/linear.py): no network runs – every output channel is the sum of its sources, the input
+   * delayed by delays[j] (samples at the trained rate, rounded) at gains[channel][j] = sign · exp(model). Each model is
+   * a constant and per group the products of its controls' features (continuous: hats on `knots` knots without the
+   * first, log v, log (1 − v), v; with positions: one-hot without the first); the sign per combination of the switch
+   * positions (the first control with positions most significant). inputs[j]: the input channel of source j, −1: each
+   * output channel its own.
+   */
+  linear?: {
+    kinds: (number[] | null)[];
+    knots: number;
+    logFloor: number;
+    sources: number;
+    channels: number;
+    delays: LinearModel[];
+    gains: (LinearModel & { signs: number[] })[][];
+    inputs: number[];
+    maxDelay: number;
+  };
   modulation?: {
     /** the LFO's shape (models from before triangles: a sine) */
     shape?: "sine" | "triangle";
@@ -100,6 +120,78 @@ export interface ModulationCurve {
   products?: [number, number][];
 }
 
+/** a model of the linear path: groups of control indices, the weights of a constant and of their features' products */
+export interface LinearModel {
+  groups: number[][];
+  weights: number[];
+}
+
+/** C++ data of the linear path (LinearEngine.h reads it); stubs without one */
+function linearLines(model: NeuralModel): string[] {
+  const lin = model.linear;
+  if (!lin) {
+    return [
+      "inline constexpr bool linearPath = false;",
+      "inline constexpr int linearSources = 1, linearChannels = 1, linearKnots = 2, linearMaxPositions = 1, linearMaxDelay = 0;",
+      "inline constexpr float linearLogFloor = 1.0e-3f;",
+      "inline constexpr int linearKind[1] = { 0 };",
+      "inline constexpr float linearPositions[1][1] = { { 0.0f } };",
+      "inline constexpr int linearInputs[1] = { -1 };",
+      "inline constexpr float linearWeights[1] = { 0.0f };",
+      "inline constexpr int linearWeightStart[2] = { 0, 0 }, linearGroups[1] = { 0 }, linearGroupStart[2] = { 0, 0 }, linearGroupCount[2] = { 0, 0 };",
+      "inline constexpr int linearSigns[1] = { 0 }, linearSignStart[1] = { 0 };",
+    ];
+  }
+  const knobs = model.parameters.length;
+  if (lin.kinds.length !== knobs) throw new Error(`model.json: the linear path has ${lin.kinds.length} controls, the network ${knobs}`);
+  if (lin.delays.length !== lin.sources || lin.inputs.length !== lin.sources) throw new Error(`model.json: the linear path has ${lin.sources} sources, but ${lin.delays.length} delays and ${lin.inputs.length} inputs`);
+  if (lin.gains.length !== lin.channels || lin.gains.some((row) => row.length !== lin.sources)) throw new Error(`model.json: the linear path's gains are not ${lin.channels} channels × ${lin.sources} sources`);
+  const width = (k: number) => (lin.kinds[k] === null ? lin.knots + 2 : lin.kinds[k]!.length - 1);
+  const combinations = lin.kinds.reduce((n, kind) => n * (kind === null ? 1 : kind.length), 1);
+  const models = [...lin.delays, ...lin.gains.flat()];
+  const weights: number[] = [], weightStart: number[] = [], groups: number[] = [], groupStart: number[] = [], groupCount: number[] = [];
+  models.forEach((m, i) => {
+    for (const g of m.groups) {
+      if (g.length < 1 || g.length > 3 || g.some((k) => !Number.isInteger(k) || k < 0 || k >= knobs)) throw new Error(`model.json: linear model ${i} has a group ${JSON.stringify(g)} (1 to 3 of ${knobs} controls)`);
+    }
+    const expected = 1 + m.groups.reduce((n, g) => n + g.reduce((p, k) => p * width(k), 1), 0);
+    if (m.weights.length !== expected) throw new Error(`model.json: linear model ${i} has ${m.weights.length} weights, expected ${expected}`);
+    weightStart.push(weights.length);
+    weights.push(...m.weights);
+    groupStart.push(groups.length);
+    groupCount.push(m.groups.length);
+    for (const g of m.groups) groups.push(g.length, ...g);
+  });
+  weightStart.push(weights.length);
+  groupStart.push(groups.length);
+  groupCount.push(0);
+  const signs: number[] = [], signStart: number[] = [];
+  for (const row of lin.gains)
+    for (const m of row) {
+      if (m.signs.length !== combinations) throw new Error(`model.json: a linear gain has ${m.signs.length} signs, expected ${combinations} combinations of positions`);
+      signStart.push(signs.length);
+      signs.push(...m.signs);
+    }
+  const maxPositions = Math.max(1, ...lin.kinds.map((k) => k?.length ?? 0));
+  const ints = (values: number[]) => (values.length ? values : [0]).join(", ");
+  return [
+    "// linear path: gains and delays over the knobs (dsp/neural/linear.py, plugin-template/neural/src/LinearEngine.h)",
+    "inline constexpr bool linearPath = true;",
+    `inline constexpr int linearSources = ${lin.sources}, linearChannels = ${lin.channels}, linearKnots = ${lin.knots}, linearMaxPositions = ${maxPositions}, linearMaxDelay = ${Math.max(1, Math.ceil(lin.maxDelay))};`,
+    `inline constexpr float linearLogFloor = ${cppNumber(Math.fround(lin.logFloor))}f;`,
+    `inline constexpr int linearKind[${knobs}] = { ${lin.kinds.map((k) => (k === null ? 0 : k.length)).join(", ")} };`,
+    `inline constexpr float linearPositions[${knobs}][${maxPositions}] = { ${lin.kinds.map((k) => `{ ${(k?.length ? k : [0]).map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} }`).join(", ")} };`,
+    `inline constexpr int linearInputs[${lin.sources}] = { ${lin.inputs.join(", ")} };`,
+    `inline constexpr float linearWeights[${weights.length}] = { ${floats(weights)} };`,
+    `inline constexpr int linearWeightStart[${weightStart.length}] = { ${ints(weightStart)} };`,
+    `inline constexpr int linearGroups[${Math.max(1, groups.length)}] = { ${ints(groups)} };`,
+    `inline constexpr int linearGroupStart[${groupStart.length}] = { ${ints(groupStart)} };`,
+    `inline constexpr int linearGroupCount[${groupCount.length}] = { ${ints(groupCount)} };`,
+    `inline constexpr int linearSigns[${signs.length}] = { ${ints(signs)} };`,
+    `inline constexpr int linearSignStart[${signStart.length}] = { ${ints(signStart)} };`,
+  ];
+}
+
 /** floor of a control's logarithm in the modulation curves (LOG_FLOOR in modulation.py) */
 const MOD_LOG_FLOOR = 1e-3;
 
@@ -110,16 +202,31 @@ const ECHO_ROWS = 12;
 function echoLines(model: NeuralModel): string[] {
   const echo = model.echo;
   if (!echo) return ["inline float echoLag (const float*) { return 0.0f; }"];
-  const lines = [
-    "// echo time in samples at the trained rate: a curve per control (dsp/neural/echo.py)",
+  if (!echo.channels) return ["// echo time in samples at the trained rate: a curve per control (dsp/neural/echo.py)", ...echoCurveLines("echoLag", echo, echo.scale, echo.weights)];
+  // an echo time per channel: the channel is the condition after the knobs
+  if (!model.channelCondition) throw new Error("model.json: an echo time per channel needs the channel as a condition");
+  return [
+    "// echo time per channel in samples at the trained rate: a curve per control (dsp/neural/echo.py)",
+    ...echo.channels.flatMap((c, i) => echoCurveLines(`echoLagChannel${i}`, echo, c.scale, c.weights)),
     "inline float echoLag (const float* knobs)",
     "{",
-    `    float sum = ${cppNumber(Math.fround(echo.weights[0]!))}f;`,
+    `    const int channel = std::clamp ((int) std::lround (knobs[${model.parameters.length}]), 0, ${echo.channels.length - 1});`,
+    ...echo.channels.map((_, i) => `    if (channel == ${i}) return echoLagChannel${i} (knobs);`),
+    "    return 0.0f;",
+    "}",
+  ];
+}
+
+function echoCurveLines(name: string, echo: NonNullable<NeuralModel["echo"]>, scale: "linear" | "log", weights: number[]): string[] {
+  const lines = [
+    `inline float ${name} (const float* knobs)`,
+    "{",
+    `    float sum = ${cppNumber(Math.fround(weights[0]!))}f;`,
   ];
   let column = 1;
   echo.kinds.forEach((kind, c) => {
     if (kind === null) {
-      const curve = [0, ...echo.weights.slice(column, column + echo.knots - 1)];
+      const curve = [0, ...weights.slice(column, column + echo.knots - 1)];
       column += echo.knots - 1;
       lines.push(
         "    {",
@@ -131,7 +238,7 @@ function echoLines(model: NeuralModel): string[] {
         "    }",
       );
     } else {
-      const values = [0, ...echo.weights.slice(column, column + kind.length - 1)];
+      const values = [0, ...weights.slice(column, column + kind.length - 1)];
       column += kind.length - 1;
       lines.push(
         "    {",
@@ -145,8 +252,8 @@ function echoLines(model: NeuralModel): string[] {
       );
     }
   });
-  if (column !== echo.weights.length) throw new Error(`model.json: the echo time model has ${echo.weights.length} weights, expected ${column}`);
-  lines.push(`    return ${echo.scale === "log" ? "std::exp (std::clamp (sum, -50.0f, 50.0f))" : "sum"};`, "}");
+  if (column !== weights.length) throw new Error(`model.json: the echo time model has ${weights.length} weights, expected ${column}`);
+  lines.push(`    return ${scale === "log" ? "std::exp (std::clamp (sum, -50.0f, 50.0f))" : "sum"};`, "}");
   return lines;
 }
 
@@ -370,6 +477,7 @@ export function generateNeuralHeader(model: NeuralModel, parameters: Parameter[]
     ...(lfo
       ? ["// LFO path: the LFO's rate (Hz) at the trained rate (dsp/neural/lfo.py)", ...modulationCurveLines("lfoRate", lfo.rate, lfo.kinds, lfo.knots)]
       : ["inline float lfoRate (const float*) { return 0.0f; }"]),
+    ...linearLines(model),
     `inline constexpr bool quantPath = ${model.quantiser ? "true" : "false"};`,
     `inline constexpr int quantOffsetCount = ${Math.max(1, model.quantiser?.offsets.length ?? 0)};`,
     `inline constexpr float quantOffsets[${Math.max(1, model.quantiser?.offsets.length ?? 0)}] = { ${(model.quantiser?.offsets.length ? model.quantiser.offsets : [0]).map((v) => cppNumber(Math.fround(v)) + "f").join(", ")} };`,

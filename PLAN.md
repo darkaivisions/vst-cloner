@@ -553,7 +553,23 @@ vst-cloner/
      clone, which then skips its DC blocker (MaBitcrush rounds down: +0.04 left, −0.08 right). MaBitcrush (now with
      its control – it was left out as setting the channels against each other): network 14.9 / 11.5 → 0.35 / 1.63 %,
      clone mean 0.60 %, unseen 1.63 %, typical 0.09 %
-   - Open: balance's per-channel delays (an echo path per channel) and sign combinations; ZynChorus; AVX on Windows
+   - Linear path ✔ (4 Dec): where every output channel is the input at a few gains and delays (≤ 3 taps per channel to
+     −30 dB in 95 % of the training renders) no network runs. Taps by matching pursuit on the output's correlation
+     with the input; delays as curves over the knobs (a line where it does as well, fitted so it rounds to every tap –
+     the plugin rounds), each a source; gains per channel and source as a sign per switch combination and log |g| as
+     an additive model with products of two controls, chosen by cross-validation. LinearEngine.h: a delay line per
+     input, the source's input the channel it feeds at the defaults. With it: clone parameter tables strictly
+     monotonic (equal neighbours from rounded texts made the host read back another value – a delay a sample short).
+     x42 balance: clone mean 164 → 0.45 %, unseen 103 → 0.78 %, typical 0.05 %; Calf Haas enhancer (3 taps: the input and a delay
+     per side): network 89 % → clone mean 0.59 %, unseen 0.03 %. No false path for MaBitcrush, MVerb, PingPongPan, GxChorus, ZynEcho. Not solved: LSP delay
+     compensator (its delay hangs on the mode – samples, distance or time – which additive curves cannot follow:
+     delays need products with a switch too), balance with both delays equal (the capture feeds one signal to both
+     inputs, so two paths with opposite signs merge into one gain that crosses zero; a stereo capture signal would
+     tell the inputs apart – also needed for a swap of the channels)
+   - Echo time per channel (4 Dec, untested on a plugin): where the channels' echoes are apart in 30 % of the renders
+     and a curve per channel explains each, an echo time per channel (the channel as a condition). IEM DualDelay is
+     no test (with two channels it runs Ambisonics: the right output is silent), ZynEcho's channels share their echo
+   - Open: ZynChorus; AVX on Windows
      (MSVC has no target_clones – needs a second translation unit and a dispatcher, untested here); editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
