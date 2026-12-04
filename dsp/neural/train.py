@@ -104,6 +104,29 @@ def load_profile(directory):
             "prerollSeconds": float(manifest["capture"].get("prerollSeconds", 0.5))}
 
 
+# of the click train (4 s, read by the modulation and LFO paths) the network trains on only this much where neither
+# path is there: a third of the signal in clicks costs a distortion its accuracy on everything else (gxtilttone:
+# 2.5 → 11 % with the clicks in the signal)
+CLICKS_KEPT_SECONDS = 0.5
+
+
+def trim_clicks(data):
+    """cuts the click train down to CLICKS_KEPT_SECONDS in every render's input and output; True if it did"""
+    clicks = next((s for s in data["segments"] if s.get("kind") == "clicks"), None)
+    if clicks is None:
+        return False
+    keep = int(CLICKS_KEPT_SECONDS * data["rate"])
+    start, end = clicks["start"] + keep, clicks["start"] + clicks["length"]
+    if end <= start:
+        return False
+    for r in data["renders"]:
+        r["x"] = np.concatenate([r["x"][:start], r["x"][end:]])
+        r["y"] = np.concatenate([r["y"][:start], r["y"][end:]])
+        emphasised = r["y"][1:] - 0.85 * r["y"][:-1]
+        r["power"] = max(float((emphasised ** 2).mean()), SILENCE_POWER)
+    return True
+
+
 def snap(positions, value):
     """Middle of the position a value falls into: the one whose range contains it, else the nearest (positionOf)."""
     best, distance = 0, math.inf
@@ -647,6 +670,13 @@ def main():
         if lfo_model is not None and args.mode == "stream":
             emit("info", message="the LFO path trains on windows, not streams")
             args.mode = "windows"
+    if mod_model is None and lfo_model is None and trim_clicks(data):
+        # the input changed: the spectra of the echo and tail paths again
+        if echo_model is not None:
+            echopath.spectra(data["renders"], device)
+        if tail:
+            for r in data["renders"]:
+                r["Xt"] = torch.fft.rfft(torch.from_numpy(r["x"]).to(device), tailpath.NFFT)
     quant_model = quantpath.analyse(data, json.load(open(os.path.join(args.data, "parameters.json")))["parameters"], emit) if args.quantise else None
     if quant_model is not None and args.mode == "stream":
         emit("info", message="the quantiser path trains on windows, not streams")
