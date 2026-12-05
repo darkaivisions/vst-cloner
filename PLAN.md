@@ -621,6 +621,10 @@ vst-cloner/
      copy with __builtin_cpu_supports; Linux keeps target_clones. The step body and its helpers are static, so the
      AVX2 unit exports stepAvx2 alone. Tested here with GCC through VCH_STEP_UNIT=ON: Bandisto clone bit-identical
      to the target_clones build; MSVC itself untested
+   - The product's 20 minutes against the batches' 6 (5 Dec): the inaccurate ones mostly lacked steps – mda Bandisto
+     typical 18.2 → 8.46 % (mean 12.6 %, sound 1.50 dB, stereo image 0.62 dB), mda Combo 19.4 → 3.67 % (mean 10.7 %,
+     sound 1.51 dB); unseen combinations gain less (Bandisto 41 → 21 %, Combo 37 → 26 %). The regression's 6 minutes
+     understate what the app (default 20) delivers
    - Open: ZynChorus; editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
