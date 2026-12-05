@@ -25,8 +25,10 @@ import modulation as modpath
 ANSWER = 96
 # features of an answer: lag-1 correlation (where its notches stand), log energy of its ringing, log level of the click
 # itself (a tremolo's gain: nothing rings after the click); and the gain over the noise at the start of the signal in
-# short windows ("level": a tremolo faster than the clicks can sample, or one that restarts on every click)
-FEATURES = ("lag1", "energy", "click", "level")
+# short windows ("level": a tremolo faster than the clicks can sample, or one that restarts on every click); the
+# click itself with its sign ("gain": an auto-panner that rotates the signal – mda RoundPan, cos θ left and sin θ
+# right – passes through zero and turns the sign, its level is a rectified sine that the log bends further)
+FEATURES = ("lag1", "energy", "click", "level", "gain")
 # the level's windows (samples: 2.7 ms at 48 kHz) and the fastest LFO it looks for
 LEVEL_WINDOW = 128
 LEVEL_MAX_RATE = 150.0
@@ -36,7 +38,7 @@ LEVEL_MAX_RATE = 150.0
 LEVEL_MIN_PERIODS = 1.0
 # the sine must explain this share of the feature's variance over the clicks, which must move at all
 MIN_EXPLAINED = 0.8
-MIN_SPREAD = {"lag1": 0.01, "energy": 0.05, "click": 0.05, "level": 0.02}
+MIN_SPREAD = {"lag1": 0.01, "energy": 0.05, "click": 0.05, "level": 0.02, "gain": 0.01}
 # rate (Hz) and phase (rad) the models must give a render to explain it
 TOL_RATE_HZ, TOL_RATE = 0.01, 0.005
 # an LFO the clicks hold for less than this many periods is measured only roughly (gx_phaser at 0.6 Hz: ±20 %):
@@ -52,6 +54,8 @@ INPUTS = 2
 def feature(h, name):
     if name == "click":
         return math.log(float(h[0]) ** 2 + 1e-12)
+    if name == "gain":
+        return float(h[0])
     h = h[1:]
     if name == "energy":
         return math.log(float((h ** 2).sum()) + 1e-12)
@@ -79,6 +83,9 @@ def measure_level(y, x, spans, rate):
     W = LEVEL_WINDOW
     t, f = [], []
     for start, length in spans:
+        # (the noise of the signal's stereo end lies beyond the part the network trains on)
+        if start + length > min(x.shape[0], y.shape[0]):
+            continue
         # (a window apart from the segment's edges: the level changes there)
         ts, fs = [], []
         for s in range(start + W, start + length - 2 * W, W):
@@ -113,7 +120,7 @@ def measure_render(r, ch, clicks_at, segments, rate, name):
 def measure(y, clicks_at, rate, name):
     """the LFO in one channel's answers to the clicks by one feature: {hz, phase, explained} or None"""
     t, H = answers(y, clicks_at, rate)
-    if len(t) < modpath.MIN_TAPS or float(((H[:, 1:] if name != "click" else H[:, :1]) ** 2).sum()) < 1e-10:
+    if len(t) < modpath.MIN_TAPS or float(((H[:, 1:] if name not in ("click", "gain") else H[:, :1]) ** 2).sum()) < 1e-10:
         return None
     f = np.array([feature(h, name) for h in H])
     if np.std(f) < MIN_SPREAD[name]:
@@ -192,7 +199,7 @@ def analyse(data, parameters, segments, emit):
         lead = 0.0
     for i, (r, w) in enumerate(zip(renders, w_all)):
         r["lfo"] = np.array([[w, free[i, ch] if free is not None else psi[ch] + w * lead] for ch in range(channels)], dtype=np.float64)
-    emit("info", message=(f"LFO path: an LFO of {hz.min():.2f} … {hz.max():.2f} Hz ({ {'lag1': 'notches', 'energy': 'ringing', 'click': 'gain', 'level': 'level over the noise'}[name] }) "
+    emit("info", message=(f"LFO path: an LFO of {hz.min():.2f} … {hz.max():.2f} Hz ({ {'lag1': 'notches', 'energy': 'ringing', 'click': 'gain', 'level': 'level over the noise', 'gain': 'signed gain'}[name] }) "
                           f"follows the controls in {count} of {len(train)} training renders"
                           + (" – it runs freely (its phase does not follow the reset)" if free is not None else "")))
     return {

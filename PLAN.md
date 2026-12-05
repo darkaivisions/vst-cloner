@@ -602,6 +602,16 @@ vst-cloner/
      doubles while it takes more than a fifth of the time (whole renders one by one: Bandisto made 10500 instead of
      18500 steps). mda Bandisto (6 min): typical 19.3 → 18.2 %, sound 3.45 → 2.65 dB, stereo image 7.65 → 2.11 dB
      (at equal steps 16.7 %, 2.28 dB, 1.98 dB); RezFilter stays inaccurate (36 %), its stereo image 3.4 → 1.5 dB
+   - Regression with today's code (5 Dec, 6 min, typical / unseen): gxts9 0.40 / 0.38 %, cheapdist 0.88 / 1.10 %,
+     gx_bossds1 0.81 / 0.74 %, ZaMaximX2 0.70 / 1.02 %, gx_phaser 0.07 / 0.59 %, gx_tremolo 0.12 / 0.36 dB,
+     drowaudio-flanger 0.26 / 0.67 dB, ZamDelay 12.3 / 17.4 %, MVerb 2.92 / 3.24 dB, mda Combo 19.4 / 37 %, mda Stereo
+     21.7 / 29 % (an echo path found, so no crosstalk path) – the distortions better than before (more steps: the
+     validation interval)
+   - Signed gain as an LFO feature ✔ (5 Dec): the click itself with its sign – an auto-panner that rotates the signal
+     (mda RoundPan: cos θ left, sin θ right) turns the sign, and its level, a rectified sine bent by the log, fitted
+     nothing: the network learnt silence (99.7 %). RoundPan 99.7 → 1.71 % (unseen 6.6 %, stereo image 0.70 dB);
+     PingPongPan takes it too (mean 1.68 → 0.86 %); gx_tremolo, gx_phaser unchanged. The level feature skips the noise
+     of the stereo end (beyond the part the network trains on)
    - AVX2 beyond Linux ✔ (4 Dec): MSVC on x64 compiles the network's step once more in NeuralStepAvx2.cpp with
      /arch:AVX2 and picks it from CPUID (OSXSAVE/XCR0 checked); other GCC/Clang (macOS on Intel) a target("avx2")
      copy with __builtin_cpu_supports; Linux keeps target_clones. The step body and its helpers are static, so the
