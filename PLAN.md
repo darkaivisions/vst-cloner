@@ -589,7 +589,10 @@ vst-cloner/
    - Click train cut for training ✔ (4 Dec): without a modulation or LFO path the 4 s of clicks (a third of the
      signal) shrink to 0.5 s for training (gxtilttone 11.2 → 2.99 %); the echo path's deconvolution ignores the
      input's clicks (ZamGate's false echoes at 20/40/100 ms gone, ZamDelay keeps its curve). gx_compressor: the
-     remaining error sits in the clicks part (~12 % against ~1.9 % before it)
+     remaining error sits in the clicks part (~12 % against ~1.9 % before it) – 1.5 s of clicks kept (5 Dec) instead of 0.5 s: gx_compressor
+     (two seeds) mean 8.9 / 7.4 → 7.0 / 6.3 %, unseen 19 / 14 → 11 / 10 %, sound 2.6 / 2.4 → 2.2 / 1.9 dB; gxtilttone
+     typical 2.0 → 2.4 %, sound 1.24 → 1.11 dB. Unchanged with today's code (6 min): ZynChorus 2.94 dB (a tail path
+     found, so no crosstalk path; stereo image 2.5 dB), SwankyAmp 59 %, ZamGEQ31 28 % (the EQ class clone: 0.66 dB)
    - Plugins with one input / one output ✔ (4 Dec): no stereo end for one input; verify and compare feed what the
      original heard and compare only the outputs it has (gx_compressor 19.8 → 3.9 %; ZamGate, whose sidechain JUCE
      counts as a second main input: typical 8.5 %, sound 2.3 dB)

@@ -119,16 +119,17 @@ def load_profile(directory):
 
 # of the click train (4 s, read by the modulation and LFO paths) the network trains on only this much where neither
 # path is there: a third of the signal in clicks costs a distortion its accuracy on everything else (gxtilttone:
-# 2.5 → 11 % with the clicks in the signal)
-CLICKS_KEPT_SECONDS = 0.5
+# 2.5 → 11 % with the clicks in the signal); 1.5 s rather than 0.5 s: a compressor learns its attack from them
+# (gx_compressor, two seeds: mean 8.9 / 7.4 → 7.0 / 6.3 %, unseen 19 / 14 → 11 / 10 %; gxtilttone 2.0 → 2.4 %)
+CLICKS_KEPT_SECONDS = 1.5
 
 
-def trim_clicks(data):
+def trim_clicks(data, kept=CLICKS_KEPT_SECONDS):
     """cuts the click train down to CLICKS_KEPT_SECONDS in every render's input and output; True if it did"""
     clicks = next((s for s in data["segments"] if s.get("kind") == "clicks"), None)
     if clicks is None:
         return False
-    keep = int(CLICKS_KEPT_SECONDS * data["rate"])
+    keep = int(kept * data["rate"])
     start, end = clicks["start"] + keep, clicks["start"] + clicks["length"]
     if end <= start:
         return False
@@ -655,6 +656,7 @@ def main():
     parser.add_argument("--envelope", type=int, default=1, help="0: no level followers as inputs")
     parser.add_argument("--lfo", type=int, default=1, help="0: no LFO path (an LFO's phase as inputs)")
     parser.add_argument("--trim-clicks", type=int, default=1, help="0: train on the whole click train even without a modulation or LFO path")
+    parser.add_argument("--clicks-kept", type=float, default=CLICKS_KEPT_SECONDS, help="seconds of the click train kept for training where it is cut")
     parser.add_argument("--cross", type=int, default=1, help="0: each channel hears its own input only, even where outputs answer the other input")
     parser.add_argument("--quantise", type=int, default=1, help="0: no quantiser path even where the output lies on a grid")
     parser.add_argument("--width", type=int, default=1, help="0: a stereo tail without its width (two unrelated noises)")
@@ -726,7 +728,7 @@ def main():
         if args.mode == "stream":
             emit("info", message="the crosstalk path trains on windows, not streams")
             args.mode = "windows"
-    if args.trim_clicks and mod_model is None and lfo_model is None and trim_clicks(data):
+    if args.trim_clicks and mod_model is None and lfo_model is None and trim_clicks(data, args.clicks_kept):
         # the input changed: the spectra of the echo and tail paths again
         if echo_model is not None:
             echopath.spectra(data["renders"], device)
