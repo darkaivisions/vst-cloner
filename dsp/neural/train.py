@@ -719,6 +719,13 @@ def main():
     # (not beside an echo, tail or modulation path: they compute one signal from one input for both channels)
     crossed = crosspath.detect(data, train) if args.cross else 0.0
     cross = crossed >= crosspath.MIN_SHARE
+    # an echo path that explains only a minority of the renders gives way to crosstalk (mda Stereo, a Haas delay
+    # between the channels: echo path in 65 of 251 renders 21.7 % → crosstalk 17.9 %, sound 3.2 → 1.5 dB)
+    if cross and echo_model is not None and echo_model["share"] < crosspath.ECHO_GIVES_WAY and not tail and mod_model is None:
+        emit("info", message=f"crosstalk instead of the echo path: an output answers the other input in {crossed:.0%} of the training renders, the echo curve explains {echo_model['share']:.0%}")
+        echo_model = None
+    if echo_model is not None:
+        echo_model.pop("share", None)
     if cross and (echo_model is not None or tail or mod_model is not None):
         emit("info", message=f"no crosstalk path beside the echo, tail or modulation path (an output answers the other input in {crossed:.0%} of the training renders)")
         cross = False

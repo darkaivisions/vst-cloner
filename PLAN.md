@@ -612,6 +612,10 @@ vst-cloner/
      nothing: the network learnt silence (99.7 %). RoundPan 99.7 → 1.71 % (unseen 6.6 %, stereo image 0.70 dB);
      PingPongPan takes it too (mean 1.68 → 0.86 %); gx_tremolo, gx_phaser unchanged. The level feature skips the noise
      of the stereo end (beyond the part the network trains on)
+   - A weak echo path gives way to crosstalk ✔ (5 Dec): where the echo curve explains under half the training renders
+     and an output answers the other input, the crosstalk path takes over (mda Stereo, a Haas delay between the
+     channels: echo in 65 of 251 renders; typical 21.7 → 17.7 %, unseen 29 → 22 %, sound 3.21 → 1.45 dB, settings off by
+     half 48 → 8). ZamDelay (395 of 401) keeps its echo path
    - AVX2 beyond Linux ✔ (4 Dec): MSVC on x64 compiles the network's step once more in NeuralStepAvx2.cpp with
      /arch:AVX2 and picks it from CPUID (OSXSAVE/XCR0 checked); other GCC/Clang (macOS on Intel) a target("avx2")
      copy with __builtin_cpu_supports; Linux keeps target_clones. The step body and its helpers are static, so the

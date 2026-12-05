@@ -17,6 +17,8 @@ import numpy as np
 MIN_RATIO = 1e-3
 # … in at least this share of the training renders (either channel)
 MIN_SHARE = 0.1
+# an echo path that explains less than this share of the training renders gives way to crosstalk
+ECHO_GIVES_WAY = 0.5
 # the answer to a segment is taken until this long after it (a delay's or reverb's repeats)
 AFTER_SECONDS = 0.5
 

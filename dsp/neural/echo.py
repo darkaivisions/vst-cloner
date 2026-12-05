@@ -215,7 +215,9 @@ def analyse(data, parameters, emit, per_channel=True):
     emit("info", message=f"echo path: the echo time ({times.min():.0f} … {times.max():.0f} ms) follows the controls in {explained.sum()} of {train.sum()} training renders ({scale} scale)")
     # the clone's delay line: room for the longest time the model gives the measured settings, and some more
     longest = max([r["lag"] for r in renders] + [float(lags[explained].max())])
-    return {"scale": scale, "kinds": kinds, "knots": KNOTS, "weights": [float(w) for w in weights], "maxLag": int(math.ceil(1.25 * longest)) + 8}
+    # (share: of the training renders the curve explains – train.py weighs it against crosstalk; not exported)
+    return {"scale": scale, "kinds": kinds, "knots": KNOTS, "weights": [float(w) for w in weights], "maxLag": int(math.ceil(1.25 * longest)) + 8,
+            "share": float(explained.sum() / max(1, train.sum()))}
 
 
 def analyse_channels(data, cond, kinds, train, length, emit):
@@ -258,7 +260,7 @@ def analyse_channels(data, cond, kinds, train, length, emit):
     first = models[0]
     return {"scale": first[0], "kinds": kinds, "knots": KNOTS, "weights": [float(w) for w in first[1]],
             "channels": [{"scale": scale, "weights": [float(w) for w in weights]} for scale, weights, _ in models],
-            "maxLag": int(math.ceil(1.25 * longest)) + 8}
+            "maxLag": int(math.ceil(1.25 * longest)) + 8, "share": float(min(m[2].sum() for m in models) / max(1, train.sum()))}
 
 
 def spectra(renders, device):
