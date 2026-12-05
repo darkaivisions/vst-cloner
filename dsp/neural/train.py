@@ -647,6 +647,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=1024)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--lr", type=float, default=2e-3)
+    parser.add_argument("--decay", type=float, default=0.0, help="AdamW weight decay (0: plain Adam)")
     parser.add_argument("--stft", type=float, default=0.0, help="weight of the multi-resolution STFT loss")
     parser.add_argument("--mode", default="windows", help="stream: whole renders in consecutive chunks (state carried); windows: random short windows")
     parser.add_argument("--film", type=int, default=1, help="0: knobs only as extra inputs (no FiLM)")
@@ -768,7 +769,7 @@ def main():
                   tail_width=tail and channels >= 2 and bool(args.width), cross=cross).to(device)
     model.quant = quant_model is not None
     rate = data["rate"]
-    optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
+    optimiser = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.decay)
     started = time.time()
     budget = args.minutes * 60
     step, best, best_state = 0, math.inf, None
@@ -839,7 +840,7 @@ def main():
                 emit("info", message=f"step {step}: training keeps diverging, stopping with the best state so far")
                 break
             model.load_state_dict(good_state)
-            optimiser = torch.optim.Adam(model.parameters(), lr=args.lr)
+            optimiser = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.decay)
             state = None
             skipped = 0
             lr_scale *= 0.5
