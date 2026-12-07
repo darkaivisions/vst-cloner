@@ -128,7 +128,7 @@ input:focus, select:focus { border-color: var(--accent); }
 .check, .toggle { display: flex; align-items: center; gap: 8px; color: var(--muted); cursor: pointer; }
 .check input, .toggle input { accent-color: var(--accent); }
 
-.segmented { display: inline-flex; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 3px; align-self: flex-start; }
+.segmented { display: inline-flex; background: var(--panel-2); border: 1px solid var(--line); border-radius: 8px; padding: 3px; align-self: flex-start; flex-wrap: wrap; max-width: 100%; }
 .segmented button { background: none; border: none; color: var(--muted); padding: 6px 14px; border-radius: 6px; }
 .segmented button.active { background: var(--accent); color: white; }
 
