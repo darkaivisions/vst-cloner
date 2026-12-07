@@ -630,6 +630,8 @@ vst-cloner/
      something, not time
    - Hung host: a verify of the ZynChorus clone stood still for 41 h (3 min CPU) – a watchdog now stops a host silent
      for 10 min and the neural verify measures once more. Open: why it hung (the clone or the host)
+   - Weight decay (--decay, AdamW; mda Combo, 20 min): 0.01 typical 3.67 → 3.27 %, unseen 26.4 → 21.9 %, mean
+     10.7 → 11.5 % – within a seed's spread, not taken as default; 0.1 ruins it (19.6 %, unseen 36 %)
    - Open: ZynChorus; editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
