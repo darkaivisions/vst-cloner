@@ -15,8 +15,9 @@ Clones (VST3/LV2) exist for **parametric EQs**, **compressors/limiters**, **gate
 **chorus/flanger/vibrato, tremolo and phaser** (an LFO moving the delay, the level or an allpass chain) can be cloned
 in a first version (no rebuilt editor yet).
 **Any other plugin** becomes a **universal clone**: a neural network, conditioned on all of its controls, is trained
-on the GPU from the measurements (see below). Long reverb tails, long delays and modulated delays are its weak spots –
-for a plugin with a class of its own, **Engine vs. network** builds both clones, compares them on the same settings
+on the GPU from the measurements (see below). Beside the network it measures paths of its own where a plugin has
+them – echoes, reverb tails, an LFO-moved delay, a free LFO (tremolo, phaser, auto-pan), plain gains and delays
+(balance, Haas), a quantiser and crosstalk between the channels. For a plugin with a class of its own, **Engine vs. network** builds both clones, compares them on the same settings
 and keeps the one that sounds closer (see below).
 Tested on Linux with native VST3/LV2 plugins and Windows plugins via yabridge; the Windows build (host, a clone built
 with MSVC and checked end to end, installer) runs on GitHub Actions.
@@ -39,17 +40,21 @@ distortions and EQs 16 Nov):
 | Distortions | 73 | 0.06–18.4 dB: 46 good or better, 14 usable, 13 inaccurate (e.g. GxMicroAmp 0.06 · Wolf Shaper 0.44 · GxBoss DS1 1.15 · GxTubeScreamer 1.93) |
 | EQs | 5 | 0.04–0.83 dB: IEM MultiEQ 0.04 · x42-eq 0.50 · ZamGEQ31 0.66 · GxBarkGraphicEQ 0.62 · GxGraphicEQ 0.83 |
 
-Universal clone, 16 plugins of different classes (clone vs. original: error-to-signal ratio, mean over all
-settings; 6 minutes of training, those marked * 20 minutes):
+Universal clone (as of 5 Dec; clone vs. original in the typical setting / in control combinations never trained on:
+error-to-signal ratio in %, for modulation and reverb the phase-blind sound deviation in dB; 6 minutes of training,
+those marked * 20 minutes – the app's default):
 
 | Result | Plugins |
 |---|---|
-| very good (< 3 %) | ZamAutoSat 0.00 % · GxTubeScreamer 0.67 % · GxTremolo 1.0 % · ZaMaximX2 1.8 % |
-| usable (3–15 %) | cheapdist 8.1 % · GxBoss DS1 8.2 % · GxTiltTone 9.7 % · ZamGEQ31* 14 % · GxPhaser 14.5 % |
-| inaccurate | ZynDistortion* 16 % and ZamGate* 17 % (typical setting 2.2 % and 4.2 % – a few hard settings are far off) · GxChorus 19 % · GxCompressor* 28 % · SwankyAmp* 29 % · ZamDelay 40 % · MVerb 41 % |
+| very good | GxPhaser 0.07 / 0.59 % · x42 balance 0.05 / 0.78 % · LSP delay compensator 0.22 % · GxTubeScreamer 0.40 / 0.38 % · ZaMaximX2 0.70 / 1.02 % · GxBoss DS1 0.81 / 0.74 % · cheapdist 0.88 / 1.10 % · mda RoundPan 1.71 / 6.6 % · Calf Haas enhancer – / 0.13 % · GxTremolo 0.12 / 0.36 dB · drowaudio-flanger 0.26 / 0.67 dB |
+| good | mda Combo* 3.67 / 26 % · ZamGate* 7.4 % · mda Bandisto* 8.46 / 21 % (stereo image 0.62 dB) · ZamDelay* 10.6 % · ZynChorus* 2.25 dB · MVerb 2.92 / 3.24 dB |
+| inaccurate | mda Stereo* 17.6 % · ZamGEQ31* 25 % (its EQ class clone: 0.66 dB) · SwankyAmp* 26.8 / 48 % · mda RezFilter* 36 % |
 
-For chorus, reverb and delay the class engines sound closer: spectral deviation GxChorus 1.8 against 2.2 dB,
-MVerb 3.3 against 9.7 dB, ZamDelay 6.6 against 13.2 dB (engine against network).
+Training time matters: from 6 to 20 minutes mda Combo went from 19.4 to 3.67 % and mda Bandisto from 18.2 to 8.46 %;
+for the four inaccurate ones it hardly helped – there the method still lacks something. Before the network had its
+echo, tail and modulation paths (19 Nov), Engine vs. network favoured the class engines for chorus, reverb and delay
+(GxChorus 1.8 against 2.2 dB, MVerb 3.3 against 9.7 dB, ZamDelay 6.6 against 13.2 dB); MVerb's network clone is now
+at 2.92 dB.
 
 For reverbs and most delays, control combinations that were not measured on their own still deviate much more
 (delays: 0.8–10 dB for seven plugins, otherwise 15–26 dB; reverbs: 2–16 dB).
@@ -77,8 +82,10 @@ universal clone (set up from the app).
 
 - **Linux – AppImage:** `npm run app:appimage` builds `vst-cloner_<version>_amd64.AppImage` (about 175 MB) in
   `apps/desktop/src-tauri/target/release/bundle/appimage/`; make it executable and start it.
-- **Windows – installer:** every push builds it on GitHub Actions ([Windows workflow](https://github.com/darkaivisions/vst-cloner/actions/workflows/windows.yml),
-  artifact "vst-cloner-windows-installer", about 58 MB). Downloads as release files will follow.
+- **Downloads:** every tag `v*` builds the Windows installer and the Linux AppImage and publishes them as a
+  [GitHub release](https://github.com/darkaivisions/vst-cloner/releases) (0.x versions as pre-releases).
+- **Windows – installer:** every push also builds it on GitHub Actions ([Windows workflow](https://github.com/darkaivisions/vst-cloner/actions/workflows/windows.yml),
+  artifact "vst-cloner-windows-installer", about 58 MB).
 
 Plugins are found in the usual folders (`~/.vst3`, `~/.lv2`, `/usr/lib/vst3`, `/usr/lib/lv2` …; on Windows
 `C:\Program Files\Common Files\VST3`). Clones are installed to `~/.vst3` and `~/.lv2` when you tick
@@ -115,6 +122,15 @@ The library's profile details replay the **editor recognition**: the original's 
 moved through its range and the level meters filmed while a sine rises from silence – with the recognised controls
 and displays drawn over the pictures. While a clone rebuilds the editor, a **live preview** under the progress bar
 shows the invisible capture as it happens.
+
+![Live view: Open Optical measured, its editor following every setting, the level over time and the transfer curve](docs/images/live.png)
+
+Beside the three steps, the **live view** shows what the running job is doing, and keeps the last state when it
+ends: the original's editor, opened a second time invisibly, follows every measured setting (measuring is not
+slower for it – only the newest setting is shown), the controls of that setting, the level over time of test signal
+and plugin output, and per effect class the frequency response, the transfer curve or the spectrum. While a clone is
+verified it draws the clone over the original with the deviation per setting; while a network trains, its training
+error and validation; at the end the clone's rebuilt editor.
 
 The plugin list and the library show what kind of effect each plugin is (EQ, Dynamics, Distortion, Delay,
 Modulation, Reverb, Filter, Phaser … – highlighted where vst-cloner has an engine of its own for it) and filter by it;
@@ -252,12 +268,27 @@ channel) and matches the PyTorch model exactly. At other host sample rates it co
 back (with anti-alias filters above it) and reports the latency. The comparison with the original is the
 error-to-signal ratio over all settings: the energy of the difference against the energy of the original.
 
+A network of this size cannot remember long, so the test signal also ends with a train of clicks and with noise
+in one input at a time, and the measurements are searched for structure the network gets as a path of its own:
+
+- **Echo path:** delays from the impulse responses (echo time and feedback over the controls, per channel where
+  the channels differ); **tail path:** a reverb tail as decaying octave-band noise set by the controls, with its
+  stereo width; both together for a delay into a reverb.
+- **Modulation path:** an LFO-moved delay read off the clicks' answers (chorus, flanger, with feedback);
+  **LFO path:** an LFO the network hears as sine and cosine of its phase – phasers, tremolos (from the level over the
+  noise), auto-panners (the click's signed gain), free LFOs with their phase measured per render.
+- **Linear path:** gains and delays over the knobs instead of a network where every output is the inputs at a few
+  taps (balance, Haas, delay compensation, channel swaps, mid/side).
+- **Crosstalk:** where an output answers the other input, each channel's network hears both inputs.
+- Smaller things: a quantiser for bit crushers, a level history (six followers from 5 ms to 3 s) for compressors, a
+  DC blocker on the output.
+
+Verification compares each channel with its own and reports how far the stereo image is off. Up to 32 controls are
+followed (for larger plugins the strongest; the rest stay at their default).
+
 In the app, **Universal** is the measurement mode for every plugin without a known effect class; the training
-environment can be set up from there. Known limits: effects with a long memory (reverb tails, delays above a few
-hundred milliseconds) and modulated delays (chorus, flanger) are beyond a network of this size – for those the
-class engines are better, and `vch best` picks between them (below); stereo effects
-that treat the channels differently are cloned as mono (one network for both channels); at most 24 controls are
-followed, the rest stay at their default.
+environment can be set up from there. Where a class engine exists, `vch best` builds both and picks the closer one
+(below).
 
 ### Gates and expanders
 
@@ -310,7 +341,8 @@ npm run vch -- compare reference.vcprofile a.vcprofile "A Clone.lv2" b.vcprofile
 both with the same settings (those of the network's measurement: all controls at random) and keeps the one that
 sounds closer to the original. The measure is the **spectral deviation**: level differences of third-octave bands
 in frames of 85 ms, in dB, which ignores the phase – a reverb whose tail differs sample by sample but sounds the
-same is not counted as wrong. The error-to-signal ratio is shown next to it. On ZamDelay the delay engine wins
+same is not counted as wrong. The error-to-signal ratio is shown next to it. On 19 Nov, before the network's own
+paths, the delay engine won on ZamDelay
 (6.6 against 13.2 dB: the network hardly makes echoes), on MVerb the reverb engine (3.3 against 9.7 dB), on
 GxChorus the modulation engine (1.8 against 2.2 dB). `vch compare` does the comparison for clones that exist already.
 
