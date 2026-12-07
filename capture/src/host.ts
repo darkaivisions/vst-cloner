@@ -140,9 +140,10 @@ function jobInput(args: string[]): string | undefined {
 }
 
 /**
- * Seconds without a line from vch-host after which it counts as hung and is killed (a verify of a ZynChorus clone
- * once stood still for 41 hours with 3 minutes of CPU time and held a whole batch). A render job writes a line per
- * render, which takes seconds; loading a plugin through Wine takes a minute at most.
+ * Seconds without a line from vch-host after which it counts as hung and is killed – a safeguard; no host has hung
+ * so far (a verify that seemed to stand still for 41 hours had run 3 minutes, the rest the machine was suspended).
+ * A render job writes a line per render, which takes seconds; loading a plugin through Wine takes a minute at most.
+ * Node's timers run on the monotonic clock, which stops while the machine sleeps, so a suspend does not trip it.
  */
 export const HOST_STALL_SECONDS = Number(process.env.VCH_HOST_STALL_SECONDS) || 600;
 

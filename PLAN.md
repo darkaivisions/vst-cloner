@@ -628,8 +628,12 @@ vst-cloner/
      (unseen 48 %), ZamGate 8.5 → 7.4 %, ZamDelay 12.3 → 10.6 %, ZynChorus 2.94 → 2.25 dB (stereo image 1.63 dB);
      barely moved: mda Stereo 17.7 → 17.6 %, ZamGEQ31 28.2 → 25.2 %, mda RezFilter 36 % – there the method lacks
      something, not time
-   - Hung host: a verify of the ZynChorus clone stood still for 41 h (3 min CPU) – a watchdog now stops a host silent
-     for 10 min and the neural verify measures once more. Open: why it hung (the clone or the host)
+   - "Hung" host – not hung: the ZynChorus clone's verify (started 5 Dec 13:29) seemed to stand still for 41 h with
+     3 min CPU, but the machine was suspended 13:31 → 6 Dec 17:54, awake 11 s, then suspended until 7 Dec 07:21 –
+     about 3.5 min awake, matching the CPU time; the rerun's verify took 27 min (533 settings, ~3 s each). The
+     watchdog (a host silent for 10 min is stopped, the neural verify measures once more) stays as a safeguard; Node's
+     timers run on the monotonic clock, so a suspend does not trip it. Long batches: under
+     `systemd-inhibit --what=sleep:idle`
    - Weight decay (--decay, AdamW; mda Combo, 20 min): 0.01 typical 3.67 → 3.27 %, unseen 26.4 → 21.9 %, mean
      10.7 → 11.5 % – within a seed's spread, not taken as default; 0.1 ruins it (19.6 %, unseen 36 %)
    - Open: ZynChorus; editor
