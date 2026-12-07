@@ -1,7 +1,7 @@
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { pluginInfo, regenerateTestSignal, runHost, type RenderJob } from "@vst-cloner/capture";
+import { HostError, pluginInfo, regenerateTestSignal, runHost, type RenderJob } from "@vst-cloner/capture";
 import { decodeWav, readCapture, encodeWav, type Profile } from "@vst-cloner/profile";
 import type { Logger } from "../build.ts";
 import { cloneValue, dynamicsCloneParameters } from "../dynamics/params.ts";
@@ -122,7 +122,14 @@ export async function verifyNeuralClone(
     await writeFile(join(workDir, "input.wav"), encodeWav({ sampleRate, channels: Array.from({ length: channels }, (_, ch) => signal[Math.min(ch, heard - 1)]!) }));
     await writeFile(join(workDir, "job.json"), JSON.stringify(job));
     log("info", `Measuring the clone with ${renders.length} measured settings …`);
-    await runHost(["render", join(workDir, "job.json")], host);
+    try {
+      await runHost(["render", join(workDir, "job.json")], host);
+    } catch (error) {
+      // a host that hung (the stall watchdog) or crashed once gets a second attempt
+      if (!(error instanceof HostError) || host.signal?.aborted) throw error;
+      log("info", `Measuring again: ${error.message.slice(0, 200)}`);
+      await runHost(["render", join(workDir, "job.json")], host);
+    }
 
     const rows: { id: string; label: string; purpose: string; esr: number; spectralDb: number; stereoDb: number; stereoBias: number }[] = [];
     for (const r of renders) {

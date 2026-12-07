@@ -139,9 +139,16 @@ function jobInput(args: string[]): string | undefined {
   }
 }
 
+/**
+ * Seconds without a line from vch-host after which it counts as hung and is killed (a verify of a ZynChorus clone
+ * once stood still for 41 hours with 3 minutes of CPU time and held a whole batch). A render job writes a line per
+ * render, which takes seconds; loading a plugin through Wine takes a minute at most.
+ */
+export const HOST_STALL_SECONDS = Number(process.env.VCH_HOST_STALL_SECONDS) || 600;
+
 export function runHost(
   args: string[],
-  options: { hostPath?: string; onMessage?: (m: HostMessage) => void; signal?: AbortSignal } = {},
+  options: { hostPath?: string; onMessage?: (m: HostMessage) => void; signal?: AbortSignal; stallSeconds?: number } = {},
 ): Promise<HostMessage[]> {
   const hostPath = options.hostPath ?? findHost();
   throwIfCancelled(options.signal);
@@ -155,9 +162,21 @@ export function runHost(
     const messages: HostMessage[] = [];
     let buffered = "";
     let stderr = "";
+    let stalled = false;
+    const stallMs = (options.stallSeconds ?? HOST_STALL_SECONDS) * 1000;
+    let watchdog: NodeJS.Timeout | undefined;
+    const watch = () => {
+      if (watchdog) clearTimeout(watchdog);
+      watchdog = setTimeout(() => {
+        stalled = true;
+        child.kill("SIGKILL");
+      }, stallMs);
+    };
+    watch();
 
     child.stdout.setEncoding("utf8");
     child.stdout.on("data", (chunk: string) => {
+      watch();
       buffered += chunk;
       let newline: number;
       while ((newline = buffered.indexOf("\n")) >= 0) {
@@ -183,8 +202,10 @@ export function runHost(
     child.on("error", (error) => reject(new HostError(`cannot start vch-host: ${error.message}`)));
     child.on("close", (code, signal) => {
       options.signal?.removeEventListener("abort", onAbort);
+      if (watchdog) clearTimeout(watchdog);
       const error = messages.find((m) => m.type === "error");
       if (options.signal?.aborted) reject(new CancelledError());
+      else if (stalled) reject(new HostError(`vch-host stopped answering for ${Math.round(stallMs / 1000)} s and was stopped`, stderr));
       else if (error) reject(new HostError(error.message, stderr));
       else if (code !== 0) reject(new HostError(`vch-host exited with ${signal ?? `code ${code}`}`, stderr));
       else resolve(messages);
