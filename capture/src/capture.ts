@@ -18,7 +18,7 @@ import { findHost, hostVersion, pluginInfo, runHost, type HostInfo, type HostMes
 import { planCaptures, PlanTooLargeError, resolveFixedValues, type CapturePlan, type ControlEffect, type FixedValue, type MeasuredSteps, type PlannedRender, type PlanOptions } from "./plan.ts";
 import { generateTestSignal, type SignalPreset } from "./signals.ts";
 
-export const GENERATOR = { name: "vst-cloner", version: "0.1.0" };
+export const GENERATOR = { name: "vst-cloner", version: "0.2.0" };
 
 export interface CaptureOptions {
   plugin: string;

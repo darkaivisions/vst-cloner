@@ -490,7 +490,7 @@ const methods: Record<string, (params: Json) => Promise<unknown> | unknown> = {
     const toolchain = checkToolchain();
     const found = (id: string) => toolchain.some((t) => t.id === id && t.found);
     return {
-      version: "0.1.0",
+      version: "0.2.0",
       platform: process.platform,
       node: process.version,
       dataDir: dataDir(),
@@ -1138,5 +1138,5 @@ export function serve(): void {
     for (const job of jobs.values()) job.controller.abort();
     setTimeout(() => process.exit(0), 200);
   });
-  send({ type: "ready", version: "0.1.0" });
+  send({ type: "ready", version: "0.2.0" });
 }

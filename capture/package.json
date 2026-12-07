@@ -1,6 +1,6 @@
 {
   "name": "@vst-cloner/capture",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Test signals, capture planning and the vch command line tool",
   "license": "GPL-3.0-or-later",
@@ -12,7 +12,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
-    "@vst-cloner/profile": "0.1.0",
-    "@vst-cloner/agent": "0.1.0"
+    "@vst-cloner/profile": "0.2.0",
+    "@vst-cloner/agent": "0.2.0"
   }
 }

@@ -1,6 +1,6 @@
 {
   "name": "vst-cloner",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Capture audio effect plugins as open profiles and rebuild them as free clones",
   "license": "GPL-3.0-or-later",
