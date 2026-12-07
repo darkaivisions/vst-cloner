@@ -624,7 +624,12 @@ vst-cloner/
    - The product's 20 minutes against the batches' 6 (5 Dec): the inaccurate ones mostly lacked steps – mda Bandisto
      typical 18.2 → 8.46 % (mean 12.6 %, sound 1.50 dB, stereo image 0.62 dB), mda Combo 19.4 → 3.67 % (mean 10.7 %,
      sound 1.51 dB); unseen combinations gain less (Bandisto 41 → 21 %, Combo 37 → 26 %). The regression's 6 minutes
-     understate what the app (default 20) delivers
+     understate what the app (default 20) delivers. The rest at 20 min (typical, 6 → 20): SwankyAmp 59 → 26.8 %
+     (unseen 48 %), ZamGate 8.5 → 7.4 %, ZamDelay 12.3 → 10.6 %, ZynChorus 2.94 → 2.25 dB (stereo image 1.63 dB);
+     barely moved: mda Stereo 17.7 → 17.6 %, ZamGEQ31 28.2 → 25.2 %, mda RezFilter 36 % – there the method lacks
+     something, not time
+   - Hung host: a verify of the ZynChorus clone stood still for 41 h (3 min CPU) – a watchdog now stops a host silent
+     for 10 min and the neural verify measures once more. Open: why it hung (the clone or the host)
    - Open: ZynChorus; editor
      reconstruction is shared with the class clones
    - Later: builder agent (Faust loop, analyst agent with REA and `spec.md`, clean-room separation)
