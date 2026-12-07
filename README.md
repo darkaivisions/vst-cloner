@@ -1,6 +1,6 @@
 # vst-cloner
 
-![vst-cloner: plugin list with effect types and filters, a delay detected and measured, ready to build the clone](docs/images/app.png)
+![vst-cloner: Open Optical measured, the live view beside the steps – its editor following every setting, the level over time and the transfer curve](docs/images/live.png)
 
 Use the effect plugins you bought on Linux: plugins are measured as a black box,
 saved as an open profile (`.vcprofile`) and rebuilt from it as a free clone (LV2/VST3/CLAP).
@@ -122,8 +122,6 @@ The library's profile details replay the **editor recognition**: the original's 
 moved through its range and the level meters filmed while a sine rises from silence – with the recognised controls
 and displays drawn over the pictures. While a clone rebuilds the editor, a **live preview** under the progress bar
 shows the invisible capture as it happens.
-
-![Live view: Open Optical measured, its editor following every setting, the level over time and the transfer curve](docs/images/live.png)
 
 Beside the three steps, the **live view** shows what the running job is doing, and keeps the last state when it
 ends: the original's editor, opened a second time invisibly, follows every measured setting (measuring is not
